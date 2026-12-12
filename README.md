@@ -2,7 +2,7 @@
 
 Qevranta Wallet is a non-custodial, Tor-routed wallet for shielded ZMR (Zecnero). Your keys are created and kept on your device. Qevranta does not hold your funds or your recovery phrase.
 
-> **Status:** early release, 0.1.0. Zecnero Mainnet has not launched, and Testnet coins have no value. Test on Testnet first.
+> **Status:** early release, 0.1.0.
 
 ## Features
 
