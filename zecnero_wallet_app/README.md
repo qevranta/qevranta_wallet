@@ -1,6 +1,6 @@
-# zecnero_wallet_app
+# Qevranta Wallet
 
-A new Flutter project.
+
 
 ## Getting Started
 
