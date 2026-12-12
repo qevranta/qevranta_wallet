@@ -1,0 +1,33 @@
+[workspace]
+
+[package]
+name = "rust_lib_zecnero_wallet_app"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+flutter_rust_bridge = "=2.13.0"
+zecnero-core = { path = "../../zecnero-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+once_cell = "1"
+dirs = "5"
+
+# Same patch as the parent workspace: Zecnero's consensus constants come from
+# the vendored zcash_protocol (branch IDs, coin type 8733, custom HRPs).
+[patch.crates-io]
+zcash_protocol = { path = "../../vendor/zcash_protocol" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

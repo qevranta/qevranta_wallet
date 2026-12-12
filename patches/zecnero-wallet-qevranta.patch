@@ -1,0 +1,216 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index d8d02a9..f2cf981 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -52,7 +52,7 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
+ rand = "0.8"
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+-ureq = { version = "2", default-features = false, features = ["json", "tls"] }
++ureq = { version = "2", default-features = false, features = ["json", "tls", "socks-proxy"] }
+ base64 = "0.22"
+ thiserror = "1"
+ dirs = "5"
+diff --git a/src/rpc.rs b/src/rpc.rs
+index 58979cf..dd6bfe8 100644
+--- a/src/rpc.rs
++++ b/src/rpc.rs
+@@ -83,6 +83,10 @@ pub struct RpcConfig {
+     pub timeout_secs: u64,
+     #[serde(default)]
+     pub mode: NodeMode,
++    /// `socks5://127.0.0.1:9052` when the node is reached through Tor.
++    /// `None` connects directly.
++    #[serde(default)]
++    pub socks_proxy_url: Option<String>,
+ }
+ 
+ fn default_timeout() -> u64 {
+@@ -119,10 +123,11 @@ impl RpcConfig {
+     /// default cookie file (`.cookie` in `node_cache_dir_in` of `dirs::cache_dir()`).
+     pub fn default_for(network: Network) -> RpcConfig {
+         RpcConfig {
+-            url: format!("http://127.0.0.1:{}", network.default_rpc_port()),
++            url: format!("http://127.0.0.1:{0}", network.default_rpc_port()),
+             cookie_path: dirs::cache_dir().map(|d| node_cache_dir_in(&d).join(".cookie")),
+             timeout_secs: default_timeout(),
+             mode: NodeMode::OwnNode,
++            socks_proxy_url: None,
+         }
+     }
+ 
+@@ -139,6 +144,7 @@ impl RpcConfig {
+                 cookie_path: None,
+                 timeout_secs: 30,
+                 mode: NodeMode::Public,
++                socks_proxy_url: None,
+             }),
+             other => Err(WalletError::NoPublicNode(other)),
+         }
+@@ -151,6 +157,7 @@ impl RpcConfig {
+             cookie_path: None,
+             timeout_secs: 30,
+             mode: NodeMode::Custom,
++            socks_proxy_url: None,
+         };
+         c.validate()?;
+         Ok(c)
+@@ -161,12 +168,14 @@ impl RpcConfig {
+         if !u.username().is_empty() || u.password().is_some() || u.query().is_some() {
+             return Err(self.bad_url());
+         }
+-        let loopback = match u.host() {
++        let host = u.host();
++        let loopback = match host {
+             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+             Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+             None => return Err(self.bad_url()),
+         };
++        let onion = matches!(host, Some(url::Host::Domain(d)) if d.ends_with(".onion"));
+         match (self.mode, u.scheme()) {
+             // Own node: loopback only, as before node modes existed.
+             (NodeMode::OwnNode, "http" | "https") if loopback => Ok(()),
+@@ -174,6 +183,9 @@ impl RpcConfig {
+             // Anything that leaves this computer must be encrypted.
+             (_, "https") => Ok(()),
+             (_, "http") if loopback => Ok(()),
++            // A `.onion` reached through the configured SOCKS proxy, which must be Tor: the connection is end-to-end
++            // encrypted by Tor itself, so `http://` is acceptable there.
++            (_, "http") if onion && self.socks_proxy_url.is_some() => Ok(()),
+             _ => Err(self.bad_url()),
+         }
+     }
+@@ -242,6 +254,11 @@ impl Rpc {
+         let mut b = ureq::AgentBuilder::new()
+             .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+             .user_agent(concat!("zecnero-wallet/", env!("CARGO_PKG_VERSION")));
++        if let Some(proxy) = &cfg.socks_proxy_url {
++            let p = ureq::Proxy::new(proxy)
++                .map_err(|e| WalletError::InvalidNodeUrl(format!("bad SOCKS proxy {proxy}: {e}")))?;
++            b = b.proxy(p);
++        }
+         if !cfg.is_remote() {
+             b = b.max_idle_connections(0);
+         }
+@@ -775,6 +792,71 @@ pub(crate) mod tests {
+         );
+     }
+ 
++    /// A SOCKS5 proxy that records the address-type byte (ATYP) of the CONNECT
++    /// request, proving whether the client resolved the hostname locally
++    /// (0x01 = IPv4 = LEAK) or sent the domain to the proxy (0x03 = remote).
++    struct RecordingSocks {
++        atyp: std::sync::Arc<std::sync::Mutex<Option<u8>>>,
++    }
++
++    impl RecordingSocks {
++        fn start() -> (Self, u16) {
++            use std::io::{Read, Write};
++            use std::net::TcpListener;
++            let l = TcpListener::bind("127.0.0.1:0").unwrap();
++            let port = l.local_addr().unwrap().port();
++            let atyp = std::sync::Arc::new(std::sync::Mutex::new(None));
++            let a2 = atyp.clone();
++            std::thread::spawn(move || {
++                for s in l.incoming() {
++                    let Ok(mut s) = s else { return };
++                    let mut hdr = [0u8; 2];
++                    if s.read_exact(&mut hdr).is_err() { return; }
++                    // version, nmethods
++                    let mut methods = vec![0u8; hdr[1] as usize];
++                    if s.read_exact(&mut methods).is_err() { return; }
++                    let _ = s.write_all(&[5, 0]); // choose no-auth
++                    let mut req = [0u8; 4];
++                    if s.read_exact(&mut req).is_err() { return; }
++                    // req: ver, cmd, rsv, atyp
++                    let atyp_byte = req[3];
++                    *a2.lock().unwrap() = Some(atyp_byte);
++                    // read the address field length according to ATYP
++                    let addrlen = match atyp_byte {
++                        0x01 => 4,
++                        0x03 => { let mut l = [0u8; 1]; let _ = s.read_exact(&mut l); l[0] as usize }
++                        0x04 => 16,
++                        _ => 0,
++                    };
++                    let mut rest = vec![0u8; addrlen + 2]; // addr + port
++                    let _ = s.read_exact(&mut rest);
++                    // reply: success, bound 0.0.0.0:0 - enough to make ureq proceed
++                    let _ = s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
++                }
++            });
++            (Self { atyp }, port)
++        }
++
++        fn atyp(&self) -> Option<u8> {
++            *self.atyp.lock().unwrap()
++        }
++    }
++
++    /// A clearnet hostname routed through SOCKS5 must be sent to the proxy as a
++    /// domain (ATYP 0x03), not resolved locally to an IP (0x01). This is the
++    /// DNS-leak guard: a regression in ureq's proxy handling fails here.
++    #[test]
++    fn socks_proxy_does_not_resolve_domain_locally() {
++        let (rec, port) = RecordingSocks::start();
++        let mut cfg = RpcConfig::custom("https://example.invalid").unwrap();
++        cfg.socks_proxy_url = Some(format!("socks5://127.0.0.1:{port}"));
++        let mut rpc = Rpc::new(cfg).unwrap();
++        rpc.set_retries(false);
++        // Any call triggers the proxy dial; ignore the result (host won't resolve
++        // through the fake proxy - we only care about the ATYP the client sent.
++        let _ = rpc.call("getblockchaininfo", json!([]));
++        assert_eq!(rec.atyp(), Some(0x03), "ureq resolved the domain locally (DNS leak) instead of sending it to the SOCKS proxy");
++    }
+     #[test]
+     fn health_fields() {
+         let h = Health::from_json(&json!({"height": 2134, "peers": 8, "synced": true}));
+diff --git a/src/sync.rs b/src/sync.rs
+index e39f1ae..66f8cfe 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -510,6 +510,7 @@ mod tests {
+                 cookie_path: None,
+                 timeout_secs: 15,
+                 mode: NodeMode::OwnNode,
++                socks_proxy_url: None,
+             };
+             probe(&Rpc::new(cfg).unwrap(), net, true)
+         };
+diff --git a/src/wallet.rs b/src/wallet.rs
+index cf36dc6..88b3c16 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -4467,6 +4467,7 @@ pub(crate) mod tests {
+                 cookie_path: None,
+                 timeout_secs: 15,
+                 mode: NodeMode::OwnNode,
++                socks_proxy_url: None,
+             };
+             job.check_genesis = false;
+             job.known.clear();
+diff --git a/tests/common/mod.rs b/tests/common/mod.rs
+index cc85c41..11942d3 100644
+--- a/tests/common/mod.rs
++++ b/tests/common/mod.rs
+@@ -103,6 +103,7 @@ filter = "warn"
+         cookie_path: Some(dir.path().join(".cookie")),
+         timeout_secs: 120,
+         mode: zecnero_wallet::NodeMode::OwnNode,
++        socks_proxy_url: None,
+     };
+     let node = Node { child, rpc, _dir: dir };
+     let t = Instant::now();
+diff --git a/tests/regtest_node_modes.rs b/tests/regtest_node_modes.rs
+index 0a2693d..df8a887 100644
+--- a/tests/regtest_node_modes.rs
++++ b/tests/regtest_node_modes.rs
+@@ -71,7 +71,7 @@ fn after_cache() {
+ 
+ fn public(url: &str) -> RpcConfig {
+     // RpcConfig::public() with the local gateway's URL instead of node.zecnero.org.
+-    RpcConfig { url: url.into(), cookie_path: None, timeout_secs: 30, mode: NodeMode::Public }
++    RpcConfig { url: url.into(), cookie_path: None, timeout_secs: 30, mode: NodeMode::Public, socks_proxy_url: None }
+ }
+ 
+ #[test]

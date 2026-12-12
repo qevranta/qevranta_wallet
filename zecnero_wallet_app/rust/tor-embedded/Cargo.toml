@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "tor-embedded"
+version = "0.1.0"
+license = "MIT"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+# onion-service-client is REQUIRED for .onion dialing. Without it, arti can
+# still route clearnet through SOCKS, but a v3 onion target fails at connect
+# with "onion services are not supported". The Android wallet dials the node
+# onion, so it must stay enabled.
+arti-client = { version = "=0.48.0", default-features = false, features = ["tokio", "rustls", "compression", "static", "onion-service-client"] }
+tor-rtcompat = { version = "=0.48.0", default-features = false, features = ["tokio", "rustls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+dirs = "5"
+futures-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

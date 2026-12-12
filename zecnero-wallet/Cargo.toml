@@ -1,0 +1,91 @@
+[package]
+name = "zecnero-wallet"
+version = "0.4.2"
+edition = "2021"
+rust-version = "1.85"
+description = "Zecnero wallet library and CLI (transparent, Sapling and Orchard): public node, your own zecnerod or a node URL"
+license = "MIT OR Apache-2.0"
+repository = "https://gitlab.com/zecnero/zecnero-wallet"
+publish = false
+
+[lib]
+name = "zecnero_wallet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zecnero-wallet"
+path = "src/bin/zecnero-wallet.rs"
+
+[[bin]]
+name = "zecnero-multisig"
+path = "src/bin/zecnero-multisig.rs"
+
+[dependencies]
+# Consensus constants (branch ID 0x01524D5A, N1/N3/nm/n2 prefixes) come from the vendored
+# zcash_protocol in zecnerod via [patch.crates-io] below.
+zcash_protocol = "0.10"
+zcash_primitives = { version = "=0.30.0", default-features = false, features = ["std", "transparent-inputs", "circuits", "multicore"] }
+zcash_proofs = { version = "=0.30.0", default-features = false, features = ["local-prover", "multicore"] }
+zcash_note_encryption = "0.4"
+incrementalmerkletree = { version = "0.8", features = ["legacy-api"] }
+blake2b_simd = "1"
+bech32 = "0.11"
+jubjub = "0.10"
+zcash_transparent = { version = "0.10", features = ["transparent-inputs"] }
+zcash_address = "0.13"
+# Script interpreter and standard-script solver (already used by zcash_transparent); the
+# multisig tool runs each signed input through it before broadcasting.
+zcash_script = { version = "0.4", default-features = false, features = ["std", "signature-validation"] }
+sapling = { package = "sapling-crypto", version = "0.7" }
+orchard = { version = "=0.15.3", default-features = false }
+zip32 = "0.2"
+secp256k1 = { version = "0.29", features = ["alloc", "recovery"] }
+bip0039 = { version = "0.12", features = ["std"] }
+bs58 = { version = "0.5", features = ["check"] }
+bip32 = { version = "=0.6.0-pre.1", default-features = false, features = ["alloc"] }
+sha2 = "0.10"
+ripemd = "0.1"
+hex = "0.4"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = { version = "1", features = ["zeroize_derive"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json", "tls", "socks-proxy"] }
+base64 = "0.22"
+thiserror = "1"
+dirs = "5"
+url = "2"
+clap = { version = "4", features = ["derive"] }
+rpassword = "7"
+fs2 = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+# zecnero-multisig keygen --random: getrandom(2) called directly (no fallback), and the
+# terminal's type-ahead discarded before the Mainnet confirmation prompt.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+# regtest_multisig drives the CLI's hidden key prompt through a pseudo-terminal.
+libc = "0.2"
+
+[patch.crates-io]
+zcash_protocol = { path = "../zecnerod/vendor/zcash_protocol" }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+debug = 0
+# The mingw import stubs carry the build directory in their COFF symbol
+# names ("_head__home_<user>_..."), which --remap-path-prefix cannot reach.
+strip = "symbols"
+
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.secp256k1-sys]
+opt-level = 3

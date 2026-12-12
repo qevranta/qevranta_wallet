@@ -1,0 +1,41 @@
+# Build output
+build/
+.dart_tool/
+.flutter-plugins-dependencies
+target/
+**/ephemeral/
+Generated.xcconfig
+flutter_export_environment.sh
+dist/
+
+# Staged third-party binaries. arti is fetched by scripts\fetch-arti.ps1
+windows/bin/
+arti.exe
+
+# Wallet and app data. Never commit
+data/
+*.wallet
+*.wallet.pending
+*.wallet.lock
+*.sqlite3
+*.sqlite3-*
+*.log
+*.zbk
+device_lock.json
+
+# Signing material and local configuration
+local.properties
+key.properties
+*.jks
+*.keystore
+*.pem
+*.key
+.env
+
+# Working notes
+HANDOFF*.md
+
+# Editors
+.vscode/
+.idea/
+*.iml

@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["zecnero-core"]
+
+# Consensus constants (branch IDs, the N1/N3 and nu prefixes, coin type 8733)
+# come from the vendored zcash_protocol. The wallet library and the desktop app
+# both depend on this patch, so it must stay here.
+[patch.crates-io]
+zcash_protocol = { path = "vendor/zcash_protocol" }
+
+[workspace.dependencies]
+zecnero-wallet = { path = "zecnero-wallet" }
+
+[profile.release]
+strip = true
+
+# Debug builds run at opt-level 1, so sync stays usable while testing. Zcash
+# proving code is very slow at opt-level 0.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

@@ -1,0 +1,660 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 992deaf..5371410 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -9,6 +9,10 @@
+ # will likely look very different (and much more reasonable).
+ # See Cargo.toml.orig for the original contents.
+ 
++# Zecnero: this vendored copy sits inside the zecnerod repository but is not a member
++# of its workspace, so it declares an empty one of its own and builds standalone.
++[workspace]
++
+ [package]
+ edition = "2024"
+ rust-version = "1.88"
+diff --git a/src/consensus.rs b/src/consensus.rs
+index e660e28..1fbe4cd 100644
+--- a/src/consensus.rs
++++ b/src/consensus.rs
+@@ -490,22 +490,39 @@ impl Parameters for MainNetwork {
+ 
+     fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
+         match nu {
+-            NetworkUpgrade::Overwinter => Some(BlockHeight(347_500)),
+-            NetworkUpgrade::Sapling => Some(BlockHeight(419_200)),
+-            NetworkUpgrade::Blossom => Some(BlockHeight(653_600)),
+-            NetworkUpgrade::Heartwood => Some(BlockHeight(903_000)),
+-            NetworkUpgrade::Canopy => Some(BlockHeight(1_046_400)),
+-            NetworkUpgrade::Nu5 => Some(BlockHeight(1_687_104)),
+-            NetworkUpgrade::Nu6 => Some(BlockHeight(2_726_400)),
+-            NetworkUpgrade::Nu6_1 => Some(BlockHeight(3_146_400)),
+-            NetworkUpgrade::Nu6_2 => Some(BlockHeight(3_364_600)),
+-            NetworkUpgrade::Nu6_3 => Some(BlockHeight(3_428_143)),
++            // Zecnero: the Genesis upgrade of Zecnero specification section 6 activates at
++            // height 1 and incorporates Overwinter through NU6. Nothing after NU6 applies, so
++            // those upgrades never activate.
++            NetworkUpgrade::Overwinter => Some(BlockHeight(1)),
++            NetworkUpgrade::Sapling => Some(BlockHeight(1)),
++            NetworkUpgrade::Blossom => Some(BlockHeight(1)),
++            NetworkUpgrade::Heartwood => Some(BlockHeight(1)),
++            NetworkUpgrade::Canopy => Some(BlockHeight(1)),
++            NetworkUpgrade::Nu5 => Some(BlockHeight(1)),
++            NetworkUpgrade::Nu6 => Some(BlockHeight(1)),
++            // Zecnero: NU1 (the `Nu6_2` variant) is Mainnet's only upgrade, from height 1, as in
++            // zebra-chain's `MAINNET_ACTIVATION_HEIGHTS` (docs/plans/nu-upgrade.md). `Nu6_1`
++            // falls forward to it. NU2 (the `Nu6_3` variant) is also active from height 1, and
++            // is the upgrade in effect there (Zecnero specification section 6).
++            NetworkUpgrade::Nu6_1 => Some(BlockHeight(1)),
++            NetworkUpgrade::Nu6_2 => Some(BlockHeight(1)),
++            NetworkUpgrade::Nu6_3 => Some(BlockHeight(1)),
+             #[cfg(zcash_unstable = "nu7")]
+             NetworkUpgrade::Nu7 => None,
+         }
+     }
+ }
+ 
++/// Zecnero: the Testnet NU1 activation height, reached at 2026-10-09 02:41:05 UTC. A copy of
++/// zebra-chain's `parameters::constants::activation_heights::testnet::NU1` (checked equal by a
++/// zebra-chain test).
++pub const ZECNERO_TESTNET_NU1_HEIGHT: u32 = 16_529;
++
++/// Zecnero: the Testnet NU2 activation height, set from the Testnet tip at the NU2 freeze. A copy
++/// of zebra-chain's `parameters::constants::activation_heights::testnet::NU2` (checked equal by a
++/// zebra-chain test).
++pub const ZECNERO_TESTNET_NU2_HEIGHT: u32 = 52_063;
++
+ /// Marker struct for the test network.
+ #[derive(PartialEq, Eq, Copy, Clone, Debug)]
+ pub struct TestNetwork;
+@@ -523,16 +540,25 @@ impl Parameters for TestNetwork {
+ 
+     fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
+         match nu {
+-            NetworkUpgrade::Overwinter => Some(BlockHeight(207_500)),
+-            NetworkUpgrade::Sapling => Some(BlockHeight(280_000)),
+-            NetworkUpgrade::Blossom => Some(BlockHeight(584_000)),
+-            NetworkUpgrade::Heartwood => Some(BlockHeight(903_800)),
+-            NetworkUpgrade::Canopy => Some(BlockHeight(1_028_500)),
+-            NetworkUpgrade::Nu5 => Some(BlockHeight(1_842_420)),
+-            NetworkUpgrade::Nu6 => Some(BlockHeight(2_976_000)),
+-            NetworkUpgrade::Nu6_1 => Some(BlockHeight(3_536_500)),
+-            NetworkUpgrade::Nu6_2 => Some(BlockHeight(4_052_000)),
+-            NetworkUpgrade::Nu6_3 => Some(BlockHeight(4_134_000)),
++            // Zecnero: the Genesis upgrade of Zecnero specification section 6 activates at
++            // height 1 and incorporates Overwinter through NU6. Nothing after NU6 applies, so
++            // those upgrades never activate.
++            NetworkUpgrade::Overwinter => Some(BlockHeight(1)),
++            NetworkUpgrade::Sapling => Some(BlockHeight(1)),
++            NetworkUpgrade::Blossom => Some(BlockHeight(1)),
++            NetworkUpgrade::Heartwood => Some(BlockHeight(1)),
++            NetworkUpgrade::Canopy => Some(BlockHeight(1)),
++            NetworkUpgrade::Nu5 => Some(BlockHeight(1)),
++            NetworkUpgrade::Nu6 => Some(BlockHeight(1)),
++            // Zecnero: NU1 (the `Nu6_2` variant) activates on Testnet at
++            // `ZECNERO_TESTNET_NU1_HEIGHT`, the copy of zebra-chain's
++            // `activation_heights::testnet::NU1` (docs/plans/nu-upgrade.md). `Nu6_1` falls
++            // forward to it.
++            NetworkUpgrade::Nu6_1 => Some(BlockHeight(ZECNERO_TESTNET_NU1_HEIGHT)),
++            NetworkUpgrade::Nu6_2 => Some(BlockHeight(ZECNERO_TESTNET_NU1_HEIGHT)),
++            // Zecnero: NU2 (the `Nu6_3` variant) activates at `ZECNERO_TESTNET_NU2_HEIGHT`
++            // (Zecnero specification section 6).
++            NetworkUpgrade::Nu6_3 => Some(BlockHeight(ZECNERO_TESTNET_NU2_HEIGHT)),
+             #[cfg(zcash_unstable = "nu7")]
+             NetworkUpgrade::Nu7 => None,
+         }
+@@ -752,10 +778,17 @@ impl TryFrom<u32> for BranchId {
+             0xf5b9_230b => Ok(BranchId::Heartwood),
+             0xe9ff_75a6 => Ok(BranchId::Canopy),
+             0xc2d6_d0b4 => Ok(BranchId::Nu5),
+-            0xc8e7_1055 => Ok(BranchId::Nu6),
++            // Zecnero: the Genesis upgrade of Zecnero specification section 6 carries branch
++            // identifier 0x01524D5A and is implemented as Nu6. Zcash's 0xc8e71055 is not
++            // accepted, so a Zcash transaction cannot be replayed onto a Zecnero chain.
++            0x0152_4d5a => Ok(BranchId::Nu6),
+             0x4dec_4df0 => Ok(BranchId::Nu6_1),
+-            0x5437_f330 => Ok(BranchId::Nu6_2),
+-            0x37a5_165b => Ok(BranchId::Nu6_3),
++            // Zecnero: NU1, implemented as Nu6_2, carries branch identifier 0x02524D5A
++            // (docs/plans/nu-upgrade.md). Zcash's NU6.2 id 0x5437f330 is not accepted.
++            0x0252_4d5a => Ok(BranchId::Nu6_2),
++            // Zecnero: NU2, implemented as Nu6_3, carries branch identifier 0x03524D5A
++            // (Zecnero specification section 6). Zcash's NU6.3 id 0x37a5165b is not accepted.
++            0x0352_4d5a => Ok(BranchId::Nu6_3),
+             #[cfg(zcash_unstable = "nu7")]
+             0xffff_ffff => Ok(BranchId::Nu7),
+             _ => Err("Unknown consensus branch ID"),
+@@ -773,10 +806,11 @@ impl From<BranchId> for u32 {
+             BranchId::Heartwood => 0xf5b9_230b,
+             BranchId::Canopy => 0xe9ff_75a6,
+             BranchId::Nu5 => 0xc2d6_d0b4,
+-            BranchId::Nu6 => 0xc8e7_1055,
++            // Zecnero: see the note in `TryFrom<u32>`.
++            BranchId::Nu6 => 0x0152_4d5a,
+             BranchId::Nu6_1 => 0x4dec_4df0,
+-            BranchId::Nu6_2 => 0x5437_f330,
+-            BranchId::Nu6_3 => 0x37a5_165b,
++            BranchId::Nu6_2 => 0x0252_4d5a,
++            BranchId::Nu6_3 => 0x0352_4d5a,
+             #[cfg(zcash_unstable = "nu7")]
+             BranchId::Nu7 => 0xffff_ffff,
+         }
+@@ -939,9 +973,25 @@ impl BranchId {
+         use BranchId::*;
+         match self {
+             Sprout | Overwinter | Sapling | Blossom | Heartwood | Canopy => None,
+-            Nu5 | Nu6 | Nu6_1 => Some(OrchardProtocolRevision::InsecureV1),
++            // Zecnero: `Nu6` is the Genesis upgrade of specification section 6, which adopts the
++            // anchored-base Action circuit of NU6.2 from height 1 (section 6.1), so a Zecnero
++            // Orchard bundle is proved and verified under the fixed circuit. Zcash has
++            // `InsecureV1` here, for the NU5..NU6.2 history Zecnero does not have. A wallet that
++            // read `InsecureV1` would prove every Orchard spend under the one circuit the node
++            // refuses; see `zebra_consensus::primitives::halo2::orchard_v5_verifier_for`.
++            //
++            // `Nu6_2` is Zecnero's NU1 (docs/plans/nu-upgrade.md): the same circuit. `Nu6_1` is
++            // never the current upgrade on a Zecnero network, and is mapped to the fixed circuit
++            // too, so that the insecure circuit is not reachable on any Zecnero network. Only
++            // `Nu5`, Zcash history Zecnero does not have, keeps `InsecureV1`.
++            //
++            // `Nu6_3` is Zecnero's NU2 (Zecnero specification section 6), which changes the proof
++            // of work and adopts none of Zcash's NU6.3 (Ironwood) rules: the same fixed circuit,
++            // and no Ironwood pool (`V3` is the revision that has one).
++            Nu5 => Some(OrchardProtocolRevision::InsecureV1),
++            Nu6 | Nu6_1 => Some(OrchardProtocolRevision::V2),
+             Nu6_2 => Some(OrchardProtocolRevision::V2),
+-            Nu6_3 => Some(OrchardProtocolRevision::V3),
++            Nu6_3 => Some(OrchardProtocolRevision::V2),
+             #[cfg(zcash_unstable = "nu7")]
+             Nu7 => Some(OrchardProtocolRevision::V3),
+         }
+@@ -1037,7 +1087,8 @@ pub mod testing {
+ #[cfg(test)]
+ mod tests {
+     use super::{
+-        BlockHeight, BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters, UPGRADES_IN_ORDER,
++        BlockHeight, BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters, TEST_NETWORK,
++        UPGRADES_IN_ORDER, ZECNERO_TESTNET_NU1_HEIGHT, ZECNERO_TESTNET_NU2_HEIGHT,
+     };
+ 
+     #[test]
+@@ -1049,7 +1100,9 @@ mod tests {
+                 MAIN_NETWORK.activation_height(nu_a),
+                 MAIN_NETWORK.activation_height(nu_b),
+             ) {
+-                (Some(a), Some(b)) if a < b => (),
++                // Zecnero: every upgrade through NU6 activates at height 1, so equal heights
++                // are expected; only an upgrade that activates before its predecessor is wrong.
++                (Some(a), Some(b)) if a <= b => (),
+                 (Some(_), None) => (),
+                 (None, None) => (),
+                 _ => panic!(
+@@ -1062,9 +1115,34 @@ mod tests {
+ 
+     #[test]
+     fn nu_is_active() {
++        // Zecnero: the Genesis upgrade activates at height 1 and incorporates Overwinter.
+         assert!(!MAIN_NETWORK.is_nu_active(NetworkUpgrade::Overwinter, BlockHeight(0)));
+-        assert!(!MAIN_NETWORK.is_nu_active(NetworkUpgrade::Overwinter, BlockHeight(347_499)));
+-        assert!(MAIN_NETWORK.is_nu_active(NetworkUpgrade::Overwinter, BlockHeight(347_500)));
++        assert!(MAIN_NETWORK.is_nu_active(NetworkUpgrade::Overwinter, BlockHeight(1)));
++
++        // Zecnero: Mainnet has every NU1 and NU2 rule from height 1, so NU1 (`Nu6_2`), the
++        // `Nu6_1` that falls forward to it, and NU2 (`Nu6_3`) are all active there (Zecnero
++        // specification section 6).
++        for nu in [
++            NetworkUpgrade::Nu6_1,
++            NetworkUpgrade::Nu6_2,
++            NetworkUpgrade::Nu6_3,
++        ] {
++            assert!(!MAIN_NETWORK.is_nu_active(nu, BlockHeight(0)), "{nu}");
++            assert!(MAIN_NETWORK.is_nu_active(nu, BlockHeight(1)), "{nu}");
++            assert!(MAIN_NETWORK.is_nu_active(nu, BlockHeight(u32::MAX)), "{nu}");
++        }
++
++        // Zecnero: the Testnet activates NU1 and NU2 at their own heights.
++        for (nu, height) in [
++            (NetworkUpgrade::Nu6_2, ZECNERO_TESTNET_NU1_HEIGHT),
++            (NetworkUpgrade::Nu6_3, ZECNERO_TESTNET_NU2_HEIGHT),
++        ] {
++            assert!(
++                !TEST_NETWORK.is_nu_active(nu, BlockHeight(height - 1)),
++                "{nu}"
++            );
++            assert!(TEST_NETWORK.is_nu_active(nu, BlockHeight(height)), "{nu}");
++        }
+     }
+ 
+     #[test]
+@@ -1082,17 +1160,25 @@ mod tests {
+             BranchId::Nu5.orchard_protocol_revision(),
+             Some(OrchardProtocolRevision::InsecureV1)
+         );
++        // Zecnero: `Nu6` (the Genesis upgrade) and `Nu6_1`, never the current upgrade on a Zecnero
++        // network, are mapped to the fixed circuit, so the unsound one is unreachable (Zecnero
++        // specification section 6.1).
++        assert_eq!(
++            BranchId::Nu6.orchard_protocol_revision(),
++            Some(OrchardProtocolRevision::V2)
++        );
+         assert_eq!(
+             BranchId::Nu6_1.orchard_protocol_revision(),
+-            Some(OrchardProtocolRevision::InsecureV1)
++            Some(OrchardProtocolRevision::V2)
+         );
+         assert_eq!(
+             BranchId::Nu6_2.orchard_protocol_revision(),
+             Some(OrchardProtocolRevision::V2)
+         );
++        // Zecnero: `Nu6_3` is NU2, under the fixed circuit (Zecnero specification section 6.1).
+         assert_eq!(
+             BranchId::Nu6_3.orchard_protocol_revision(),
+-            Some(OrchardProtocolRevision::V3)
++            Some(OrchardProtocolRevision::V2)
+         );
+         #[cfg(zcash_unstable = "nu7")]
+         assert_eq!(
+@@ -1103,61 +1189,36 @@ mod tests {
+ 
+     #[test]
+     fn branch_id_for_height() {
++        // Zecnero: Mainnet's branch from height 1 is NU2's, 0x03524D5A, implemented as `Nu6_3`
++        // (Zecnero specification section 6).
+         assert_eq!(
+             BranchId::for_height(&MAIN_NETWORK, BlockHeight(0)),
+             BranchId::Sprout,
+         );
+         assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(419_199)),
+-            BranchId::Overwinter,
+-        );
+-        assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(419_200)),
+-            BranchId::Sapling,
+-        );
+-        assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(903_000)),
+-            BranchId::Heartwood,
+-        );
+-        assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(1_046_400)),
+-            BranchId::Canopy,
+-        );
+-        assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(1_687_104)),
+-            BranchId::Nu5,
+-        );
+-        assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(2_726_399)),
+-            BranchId::Nu5,
+-        );
+-        assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(2_726_400)),
+-            BranchId::Nu6,
+-        );
+-        assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_146_400)),
+-            BranchId::Nu6_1,
+-        );
+-        assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_364_599)),
+-            BranchId::Nu6_1,
+-        );
+-        assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_364_600)),
+-            BranchId::Nu6_2,
+-        );
+-        assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_428_142)),
+-            BranchId::Nu6_2,
+-        );
+-        assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_428_143)),
++            BranchId::for_height(&MAIN_NETWORK, BlockHeight(1)),
+             BranchId::Nu6_3,
+         );
+         assert_eq!(
+-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(5_000_000)),
++            BranchId::for_height(&MAIN_NETWORK, BlockHeight(u32::MAX)),
+             BranchId::Nu6_3,
+         );
++
++        // Zecnero: the Testnet starts with the Genesis upgrade (0x01524D5A, `Nu6`) at height 1,
++        // then NU1 (`Nu6_2`) and NU2 (`Nu6_3`) at their heights.
++        for (height, branch_id) in [
++            (1, BranchId::Nu6),
++            (ZECNERO_TESTNET_NU1_HEIGHT - 1, BranchId::Nu6),
++            (ZECNERO_TESTNET_NU1_HEIGHT, BranchId::Nu6_2),
++            (ZECNERO_TESTNET_NU2_HEIGHT - 1, BranchId::Nu6_2),
++            (ZECNERO_TESTNET_NU2_HEIGHT, BranchId::Nu6_3),
++            (u32::MAX, BranchId::Nu6_3),
++        ] {
++            assert_eq!(
++                BranchId::for_height(&TEST_NETWORK, BlockHeight(height)),
++                branch_id,
++                "Testnet height {height}",
++            );
++        }
+     }
+ }
+diff --git a/src/constants/mainnet.rs b/src/constants/mainnet.rs
+index fbb1fbe..bc8c4f6 100644
+--- a/src/constants/mainnet.rs
++++ b/src/constants/mainnet.rs
+@@ -1,9 +1,14 @@
+-//! Constants for the Zcash main network.
++//! Constants for the Zecnero main network.
++//!
++//! The address encodings of Zecnero specification section 5.11. Every value assigned there
++//! differs from Zcash's, so a Zcash encoding is rejected by the decoders that read these
++//! constants, and a Zecnero encoding is rejected by Zcash.
+ 
+-/// The mainnet coin type for ZEC, as defined by [SLIP 44].
++/// The mainnet coin type for ZMR, as defined by [SLIP 44].
+ ///
+ /// [SLIP 44]: https://github.com/satoshilabs/slips/blob/master/slip-0044.md
+-pub const COIN_TYPE: u32 = 133;
++// Zecnero: the SLIP-44 coin type for ZMR; Zcash uses 133. It is used only for key derivation paths.
++pub const COIN_TYPE: u32 = 8733;
+ 
+ /// The HRP for a Bech32-encoded mainnet Sapling [`ExtendedSpendingKey`].
+ ///
+@@ -11,7 +16,8 @@ pub const COIN_TYPE: u32 = 133;
+ ///
+ /// [`ExtendedSpendingKey`]: https://docs.rs/sapling-crypto/latest/sapling_crypto/zip32/struct.ExtendedSpendingKey.html
+ /// [ZIP 32]: https://github.com/zcash/zips/blob/main/zips/zip-0032.rst
+-pub const HRP_SAPLING_EXTENDED_SPENDING_KEY: &str = "secret-extended-key-main";
++// Zecnero: assigned by specification section 5.11; Zcash uses "secret-extended-key-main".
++pub const HRP_SAPLING_EXTENDED_SPENDING_KEY: &str = "zmr-secret-extended-key-main";
+ 
+ /// The HRP for a Bech32-encoded mainnet [`ExtendedFullViewingKey`].
+ ///
+@@ -19,7 +25,8 @@ pub const HRP_SAPLING_EXTENDED_SPENDING_KEY: &str = "secret-extended-key-main";
+ ///
+ /// [`ExtendedFullViewingKey`]: https://docs.rs/sapling-crypto/latest/sapling_crypto/zip32/struct.ExtendedFullViewingKey.html
+ /// [ZIP 32]: https://github.com/zcash/zips/blob/main/zips/zip-0032.rst
+-pub const HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY: &str = "zxviews";
++// Zecnero: assigned by specification section 5.11; Zcash uses "zxviews".
++pub const HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY: &str = "nxviews";
+ 
+ /// The HRP for a Bech32-encoded mainnet Sapling [`PaymentAddress`].
+ ///
+@@ -27,14 +34,18 @@ pub const HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY: &str = "zxviews";
+ ///
+ /// [`PaymentAddress`]: https://docs.rs/sapling-crypto/latest/sapling_crypto/struct.PaymentAddress.html
+ /// [Zcash Protocol Specification]: https://github.com/zcash/zips/blob/main/rendered/protocol/protocol.pdf
+-pub const HRP_SAPLING_PAYMENT_ADDRESS: &str = "zs";
++// Zecnero: assigned by specification section 5.11; Zcash uses "zs".
++pub const HRP_SAPLING_PAYMENT_ADDRESS: &str = "ns";
+ 
+ /// The prefix for a Base58Check-encoded mainnet Sprout address.
+ ///
+ /// Defined in the [Zcash Protocol Specification section 5.6.3][sproutpaymentaddrencoding].
+ ///
+ /// [sproutpaymentaddrencoding]: https://zips.z.cash/protocol/protocol.pdf#sproutpaymentaddrencoding
+-pub const B58_SPROUT_ADDRESS_PREFIX: [u8; 2] = [0x16, 0x9a];
++// Zecnero: Sprout is removed (specification section 7), so this prefix is never encoded or
++// decoded. It is still Zecnero's own value rather than Zcash's, so that no encoding a Zecnero
++// build can produce reads as a Zcash address. It encodes addresses leading with `NZ`.
++pub const B58_SPROUT_ADDRESS_PREFIX: [u8; 2] = [0x08, 0x75];
+ 
+ /// The prefix for a Base58Check-encoded DER-encoded mainnet [`SecretKey`], as specified via the
+ /// bitcoin-derived [`EncodeSecret`] format function.
+@@ -46,35 +57,46 @@ pub const B58_SECRET_KEY_PREFIX: [u8; 1] = [0x80];
+ /// The prefix for a Base58Check-encoded mainnet [`PublicKeyHash`].
+ ///
+ /// [`PublicKeyHash`]: https://docs.rs/zcash_transparent/latest/zcash_transparent/address/enum.TransparentAddress.html
+-pub const B58_PUBKEY_ADDRESS_PREFIX: [u8; 2] = [0x1c, 0xb8];
++// Zecnero: assigned by specification section 5.11, so that every address starts with "N1";
++// Zcash uses [0x1c, 0xb8], which starts with "t1".
++pub const B58_PUBKEY_ADDRESS_PREFIX: [u8; 2] = [0x0b, 0xd3];
+ 
+ /// The prefix for a Base58Check-encoded mainnet [`ScriptHash`].
+ ///
+ /// [`ScriptHash`]: https://docs.rs/zcash_transparent/latest/zcash_transparent/address/enum.TransparentAddress.html
+-pub const B58_SCRIPT_ADDRESS_PREFIX: [u8; 2] = [0x1c, 0xbd];
++// Zecnero: assigned by specification section 5.11, so that every address starts with "N3";
++// Zcash uses [0x1c, 0xbd], which starts with "t3".
++pub const B58_SCRIPT_ADDRESS_PREFIX: [u8; 2] = [0x0b, 0xd8];
+ 
+ /// The HRP for a Bech32m-encoded mainnet [ZIP 320] TEX address.
+ ///
+ /// [ZIP 320]: https://zips.z.cash/zip-0320
+-pub const HRP_TEX_ADDRESS: &str = "tex";
++// Zecnero: section 7 does not carry ZIP 320 over, so nothing encodes a TEX address today. The
++// prefix is still Zecnero's rather than Zcash's, so that no encoding a Zecnero build can produce
++// reads as a Zcash address. Its Base58Check counterpart is the P2PKH prefix; see
++// `zebra_chain::parameters::NetworkKind::tex_address_prefix`.
++pub const HRP_TEX_ADDRESS: &str = "ntex";
+ 
+ /// The HRP for a Bech32m-encoded mainnet Unified Address.
+ ///
+ /// Defined in [ZIP 316][zip-0316].
+ ///
+ /// [zip-0316]: https://zips.z.cash/zip-0316
+-pub const HRP_UNIFIED_ADDRESS: &str = "u";
++// Zecnero: assigned by specification section 5.11; Zcash uses "u".
++pub const HRP_UNIFIED_ADDRESS: &str = "nu";
+ 
+ /// The HRP for a Bech32m-encoded mainnet Unified FVK.
+ ///
+ /// Defined in [ZIP 316][zip-0316].
+ ///
+ /// [zip-0316]: https://zips.z.cash/zip-0316
+-pub const HRP_UNIFIED_FVK: &str = "uview";
++// Zecnero: assigned by specification section 5.11; Zcash uses "uview".
++pub const HRP_UNIFIED_FVK: &str = "nuview";
+ 
+ /// The HRP for a Bech32m-encoded mainnet Unified IVK.
+ ///
+ /// Defined in [ZIP 316][zip-0316].
+ ///
+ /// [zip-0316]: https://zips.z.cash/zip-0316
+-pub const HRP_UNIFIED_IVK: &str = "uivk";
++// Zecnero: assigned by specification section 5.11; Zcash uses "uivk".
++pub const HRP_UNIFIED_IVK: &str = "nuivk";
+diff --git a/src/constants/regtest.rs b/src/constants/regtest.rs
+index b948ca2..54bdd9c 100644
+--- a/src/constants/regtest.rs
++++ b/src/constants/regtest.rs
+@@ -2,12 +2,16 @@
+ //!
+ //! `regtest` is a `zcashd`-specific environment used for local testing. They mostly reuse
+ //! the testnet constants.
++//!
++//! Zecnero: the values that are Testnet's are written as references to Testnet's, so that the two
++//! cannot drift apart. `zebra_chain::parameters::NetworkKind` reads Testnet's constants for
++//! Regtest, so a Regtest-only copy of one of them would never be reached.
+ //! These constants are defined in [the `zcashd` codebase].
+ //!
+ //! [the `zcashd` codebase]: <https://github.com/zcash/zcash/blob/128d863fb8be39ee294fda397c1ce3ba3b889cb2/src/chainparams.cpp#L482-L496>
+ 
+ /// The regtest cointype reuses the testnet cointype
+-pub const COIN_TYPE: u32 = 1;
++pub const COIN_TYPE: u32 = super::testnet::COIN_TYPE;
+ 
+ /// The HRP for a Bech32-encoded regtest Sapling [`ExtendedSpendingKey`].
+ ///
+@@ -15,7 +19,10 @@ pub const COIN_TYPE: u32 = 1;
+ ///
+ /// [`ExtendedSpendingKey`]: https://docs.rs/sapling-crypto/latest/sapling_crypto/zip32/struct.ExtendedSpendingKey.html
+ /// [the `zcashd` codebase]: <https://github.com/zcash/zcash/blob/128d863fb8be39ee294fda397c1ce3ba3b889cb2/src/chainparams.cpp#L496>
+-pub const HRP_SAPLING_EXTENDED_SPENDING_KEY: &str = "secret-extended-key-regtest";
++// Zecnero: the specification assigns no Regtest encodings, because Regtest is local to a node.
++// These follow the Testnet values of section 5.11 with Zcash's Regtest naming, so that a Regtest
++// encoding is never mistaken for a Testnet one; see docs/DECISIONS.md.
++pub const HRP_SAPLING_EXTENDED_SPENDING_KEY: &str = "zmr-secret-extended-key-regtest";
+ 
+ /// The HRP for a Bech32-encoded regtest Sapling [`ExtendedFullViewingKey`].
+ ///
+@@ -23,7 +30,7 @@ pub const HRP_SAPLING_EXTENDED_SPENDING_KEY: &str = "secret-extended-key-regtest
+ ///
+ /// [`ExtendedFullViewingKey`]: https://docs.rs/sapling-crypto/latest/sapling_crypto/zip32/struct.ExtendedFullViewingKey.html
+ /// [the `zcashd` codebase]: <https://github.com/zcash/zcash/blob/128d863fb8be39ee294fda397c1ce3ba3b889cb2/src/chainparams.cpp#L494>
+-pub const HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY: &str = "zxviewregtestsapling";
++pub const HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY: &str = "nxviewregtestsapling";
+ 
+ /// The HRP for a Bech32-encoded regtest Sapling [`PaymentAddress`].
+ ///
+@@ -31,7 +38,7 @@ pub const HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY: &str = "zxviewregtestsapling";
+ ///
+ /// [`PaymentAddress`]: https://docs.rs/sapling-crypto/latest/sapling_crypto/struct.PaymentAddress.html
+ /// [the `zcashd` codebase]: <https://github.com/zcash/zcash/blob/128d863fb8be39ee294fda397c1ce3ba3b889cb2/src/chainparams.cpp#L493>
+-pub const HRP_SAPLING_PAYMENT_ADDRESS: &str = "zregtestsapling";
++pub const HRP_SAPLING_PAYMENT_ADDRESS: &str = "nregtestsapling";
+ 
+ /// The prefix for a Base58Check-encoded regtest Sprout address.
+ ///
+@@ -39,41 +46,42 @@ pub const HRP_SAPLING_PAYMENT_ADDRESS: &str = "zregtestsapling";
+ /// Same as the testnet prefix.
+ ///
+ /// [sproutpaymentaddrencoding]: https://zips.z.cash/protocol/protocol.pdf#sproutpaymentaddrencoding
+-pub const B58_SPROUT_ADDRESS_PREFIX: [u8; 2] = [0x16, 0xb6];
++pub const B58_SPROUT_ADDRESS_PREFIX: [u8; 2] = super::testnet::B58_SPROUT_ADDRESS_PREFIX;
+ 
+ /// The prefix for a Base58Check-encoded DER-encoded regtest [`SecretKey`], as specified via the
+ /// bitcoin-derived [`EncodeSecret`] format function.
+ ///
+ /// [`SecretKey`]: https://docs.rs/secp256k1/latest/secp256k1/struct.SecretKey.html
+ /// [`EncodeSecret`]: https://github.com/zcash/zcash/blob/1f1f7a385adc048154e7f25a3a0de76f3658ca09/src/key_io.cpp#L298
+-pub const B58_SECRET_KEY_PREFIX: [u8; 1] = [0xef];
++pub const B58_SECRET_KEY_PREFIX: [u8; 1] = super::testnet::B58_SECRET_KEY_PREFIX;
+ 
+ /// The prefix for a Base58Check-encoded regtest transparent [`PublicKeyHash`].
+ /// Same as the testnet prefix.
+ ///
+ /// [`PublicKeyHash`]: https://docs.rs/zcash_primitives/latest/zcash_primitives/legacy/enum.TransparentAddress.html
+-pub const B58_PUBKEY_ADDRESS_PREFIX: [u8; 2] = [0x1d, 0x25];
++// Zecnero: Regtest shares the Testnet transparent prefixes of section 5.11, as in Zcash.
++pub const B58_PUBKEY_ADDRESS_PREFIX: [u8; 2] = super::testnet::B58_PUBKEY_ADDRESS_PREFIX;
+ 
+ /// The prefix for a Base58Check-encoded regtest transparent [`ScriptHash`].
+ /// Same as the testnet prefix.
+ ///
+ /// [`ScriptHash`]: https://docs.rs/zcash_primitives/latest/zcash_primitives/legacy/enum.TransparentAddress.html
+-pub const B58_SCRIPT_ADDRESS_PREFIX: [u8; 2] = [0x1c, 0xba];
++pub const B58_SCRIPT_ADDRESS_PREFIX: [u8; 2] = super::testnet::B58_SCRIPT_ADDRESS_PREFIX;
+ 
+ /// The HRP for a Bech32m-encoded regtest [ZIP 320] TEX address.
+ ///
+ /// [ZIP 320]: https://zips.z.cash/zip-0320
+-pub const HRP_TEX_ADDRESS: &str = "texregtest";
++pub const HRP_TEX_ADDRESS: &str = "ntexregtest";
+ 
+ /// The HRP for a Bech32m-encoded regtest Unified Address.
+ ///
+ /// Defined in [ZIP 316][zip-0316].
+ ///
+ /// [zip-0316]: https://zips.z.cash/zip-0316
+-pub const HRP_UNIFIED_ADDRESS: &str = "uregtest";
++pub const HRP_UNIFIED_ADDRESS: &str = "nuregtest";
+ 
+ /// The HRP for a Bech32m-encoded regtest Unified FVK.
+-pub const HRP_UNIFIED_FVK: &str = "uviewregtest";
++pub const HRP_UNIFIED_FVK: &str = "nuviewregtest";
+ 
+ /// The HRP for a Bech32m-encoded regtest Unified IVK.
+-pub const HRP_UNIFIED_IVK: &str = "uivkregtest";
++pub const HRP_UNIFIED_IVK: &str = "nuivkregtest";
+diff --git a/src/constants/testnet.rs b/src/constants/testnet.rs
+index 1f4166f..0cb563f 100644
+--- a/src/constants/testnet.rs
++++ b/src/constants/testnet.rs
+@@ -1,4 +1,6 @@
+-//! Constants for the Zcash test network.
++//! Constants for the Zecnero test network.
++//!
++//! The address encodings of Zecnero specification section 5.11.
+ 
+ /// The testnet coin type for ZEC, as defined by [SLIP 44].
+ ///
+@@ -11,7 +13,8 @@ pub const COIN_TYPE: u32 = 1;
+ ///
+ /// [`ExtendedSpendingKey`]: https://docs.rs/sapling-crypto/latest/sapling_crypto/zip32/struct.ExtendedSpendingKey.html
+ /// [ZIP 32]: https://github.com/zcash/zips/blob/main/zips/zip-0032.rst
+-pub const HRP_SAPLING_EXTENDED_SPENDING_KEY: &str = "secret-extended-key-test";
++// Zecnero: assigned by specification section 5.11; Zcash uses "secret-extended-key-test".
++pub const HRP_SAPLING_EXTENDED_SPENDING_KEY: &str = "zmr-secret-extended-key-test";
+ 
+ /// The HRP for a Bech32-encoded testnet Sapling [`ExtendedFullViewingKey`].
+ ///
+@@ -19,7 +22,8 @@ pub const HRP_SAPLING_EXTENDED_SPENDING_KEY: &str = "secret-extended-key-test";
+ ///
+ /// [`ExtendedFullViewingKey`]: https://docs.rs/sapling-crypto/latest/sapling_crypto/zip32/struct.ExtendedFullViewingKey.html
+ /// [ZIP 32]: https://github.com/zcash/zips/blob/main/zips/zip-0032.rst
+-pub const HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY: &str = "zxviewtestsapling";
++// Zecnero: assigned by specification section 5.11; Zcash uses "zxviewtestsapling".
++pub const HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY: &str = "nxviewtestsapling";
+ 
+ /// The HRP for a Bech32-encoded testnet Sapling [`PaymentAddress`].
+ ///
+@@ -27,14 +31,18 @@ pub const HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY: &str = "zxviewtestsapling";
+ ///
+ /// [`PaymentAddress`]: https://docs.rs/sapling-crypto/latest/sapling_crypto/struct.PaymentAddress.html
+ /// [Zcash Protocol Specification]: https://github.com/zcash/zips/blob/main/rendered/protocol/protocol.pdf
+-pub const HRP_SAPLING_PAYMENT_ADDRESS: &str = "ztestsapling";
++// Zecnero: assigned by specification section 5.11; Zcash uses "ztestsapling".
++pub const HRP_SAPLING_PAYMENT_ADDRESS: &str = "ntestsapling";
+ 
+ /// The prefix for a Base58Check-encoded testnet Sprout address.
+ ///
+ /// Defined in the [Zcash Protocol Specification section 5.6.3][sproutpaymentaddrencoding].
+ ///
+ /// [sproutpaymentaddrencoding]: https://zips.z.cash/protocol/protocol.pdf#sproutpaymentaddrencoding
+-pub const B58_SPROUT_ADDRESS_PREFIX: [u8; 2] = [0x16, 0xb6];
++// Zecnero: Sprout is removed (specification section 7), so this prefix is never encoded or
++// decoded. It is still Zecnero's own value rather than Zcash's, so that no encoding a Zecnero
++// build can produce reads as a Zcash address. It encodes addresses leading with `nz`.
++pub const B58_SPROUT_ADDRESS_PREFIX: [u8; 2] = [0x12, 0x0b];
+ 
+ /// The prefix for a Base58Check-encoded DER-encoded testnet [`SecretKey`], as specified via the
+ /// bitcoin-derived [`EncodeSecret`] format function.
+@@ -46,35 +54,43 @@ pub const B58_SECRET_KEY_PREFIX: [u8; 1] = [0xef];
+ /// The prefix for a Base58Check-encoded testnet transparent [`PublicKeyHash`].
+ ///
+ /// [`PublicKeyHash`]: https://docs.rs/zcash_primitives/latest/zcash_primitives/legacy/enum.TransparentAddress.html
+-pub const B58_PUBKEY_ADDRESS_PREFIX: [u8; 2] = [0x1d, 0x25];
++// Zecnero: assigned by specification section 5.11, so that every address starts with "nm";
++// Zcash uses [0x1d, 0x25], which starts with "tm".
++pub const B58_PUBKEY_ADDRESS_PREFIX: [u8; 2] = [0x19, 0xc4];
+ 
+ /// The prefix for a Base58Check-encoded testnet transparent [`ScriptHash`].
+ ///
+ /// [`ScriptHash`]: https://docs.rs/zcash_primitives/latest/zcash_primitives/legacy/enum.TransparentAddress.html
+-pub const B58_SCRIPT_ADDRESS_PREFIX: [u8; 2] = [0x1c, 0xba];
++// Zecnero: assigned by specification section 5.11, so that every address starts with "n2";
++// Zcash uses [0x1c, 0xba], which starts with "t2".
++pub const B58_SCRIPT_ADDRESS_PREFIX: [u8; 2] = [0x19, 0x59];
+ 
+ /// The HRP for a Bech32m-encoded testnet [ZIP 320] TEX address.
+ ///
+ /// [ZIP 320]: https://zips.z.cash/zip-0320
+-pub const HRP_TEX_ADDRESS: &str = "textest";
++// Zecnero: TEX addresses are rejected; see the Mainnet constant of the same name.
++pub const HRP_TEX_ADDRESS: &str = "ntextest";
+ 
+ /// The HRP for a Bech32m-encoded testnet Unified Address.
+ ///
+ /// Defined in [ZIP 316][zip-0316].
+ ///
+ /// [zip-0316]: https://zips.z.cash/zip-0316
+-pub const HRP_UNIFIED_ADDRESS: &str = "utest";
++// Zecnero: assigned by specification section 5.11; Zcash uses "utest".
++pub const HRP_UNIFIED_ADDRESS: &str = "nutest";
+ 
+ /// The HRP for a Bech32m-encoded testnet Unified FVK.
+ ///
+ /// Defined in [ZIP 316][zip-0316].
+ ///
+ /// [zip-0316]: https://zips.z.cash/zip-0316
+-pub const HRP_UNIFIED_FVK: &str = "uviewtest";
++// Zecnero: assigned by specification section 5.11; Zcash uses "uviewtest".
++pub const HRP_UNIFIED_FVK: &str = "nuviewtest";
+ 
+ /// The HRP for a Bech32m-encoded testnet Unified IVK.
+ ///
+ /// Defined in [ZIP 316][zip-0316].
+ ///
+ /// [zip-0316]: https://zips.z.cash/zip-0316
+-pub const HRP_UNIFIED_IVK: &str = "uivktest";
++// Zecnero: assigned by specification section 5.11; Zcash uses "uivktest".
++pub const HRP_UNIFIED_IVK: &str = "nuivktest";
