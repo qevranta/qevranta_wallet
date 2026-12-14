@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'package:material_ui/material_ui.dart';
+import '../main.dart';
+import '../services/clipboard_guard.dart';
 import '../services/device_lock.dart';
+import '../services/node_directory.dart';
 import '../services/wallet_service.dart';
 import '../services/wallet_store.dart';
 import '../widgets/reveal.dart';
@@ -29,11 +32,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Timer? _flashTimer;
   Timer? _poll;
 
+  /// The network whose node directory is shown. Tracks the open wallet so the
+  /// directory never offers a node the wallet cannot use.
+  String _network = kDefaultNetwork;
+
   bool _autoShield = true;
   bool _deviceLockOn = false;
 
   String _exportAddress = '';
   String _exportViewKey = '';
+
+  String _miningAddress = '';
+  bool _miningBusy = false;
+
+  /// Loads the transparent payout address. On demand only (button tap): the
+  /// address is stable, so there is nothing to refresh automatically.
+  Future<void> _loadMiningAddress() async {
+    setState(() => _miningBusy = true);
+    try {
+      final a = await WalletService.miningAddress();
+      if (mounted) setState(() => _miningAddress = a);
+    } catch (e) {
+      if (mounted) _snack('Could not load the payout address: $e');
+    } finally {
+      if (mounted) setState(() => _miningBusy = false);
+    }
+  }
 
   @override
   void initState() {
@@ -45,6 +69,137 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _deviceLockOn = DeviceLock.instance.enabled;
     _refreshTor();
     _poll = Timer.periodic(const Duration(seconds: 2), (_) => _refreshTor());
+    _loadOpenNetwork();
+  }
+
+  /// Which network the open wallet is on, so the node directory filters
+  /// correctly. No wallet open: the default network.
+  Future<void> _loadOpenNetwork() async {
+    try {
+      final n = await WalletService.network();
+      if (mounted) setState(() => _network = n);
+    } catch (_) {
+      // No wallet open, or the wallet is busy. Keep the default.
+    }
+  }
+
+  /// Selects a directory node (preset or custom). Onion nodes need Tor, so a
+  /// Tor-off selection is refused before anything is applied or saved.
+  Future<void> _selectNode(NodeEntry entry) async {
+    final cfg = NodeStore.load();
+    if (!cfg.useTor && entry.url.toLowerCase().contains('.onion')) {
+      _snack('Onion addresses only work through Tor. Turn Tor on first.');
+      return;
+    }
+    setState(() => _nodeBusy = true);
+    final err = await WalletService.applyNodeUrl(entry.url);
+    if (!mounted) return;
+    setState(() {
+      _nodeBusy = false;
+      _urlCtrl.text = entry.url;
+    });
+    if (err != null) {
+      _snack(err);
+    } else {
+      _flashSaved('Node: ${entry.name}. Saved.');
+    }
+    await _refreshTor();
+  }
+
+  /// Back to the default node for the network (empty URL).
+  Future<void> _clearNode() async {
+    setState(() => _nodeBusy = true);
+    final err = await WalletService.applyNodeUrl('');
+    if (!mounted) return;
+    setState(() {
+      _nodeBusy = false;
+      _urlCtrl.text = '';
+    });
+    if (err != null) {
+      _snack(err);
+    } else {
+      _flashSaved('Using the default node for $_network. Saved.');
+    }
+    await _refreshTor();
+  }
+
+  /// Adds a custom node to the directory, then selects it.
+  Future<void> _addCustomNode() async {
+    final nameCtl = TextEditingController();
+    final urlCtl = TextEditingController();
+    final result = await showDialog<(String, String)>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Add a custom node'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: nameCtl,
+              decoration: const InputDecoration(
+                labelText: 'Name',
+                hintText: 'e.g. My VPS node',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: urlCtl,
+              decoration: const InputDecoration(
+                labelText: 'URL',
+                hintText: 'http://<your-node>.onion:9090',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(
+                  ctx, (nameCtl.text.trim(), urlCtl.text.trim())),
+              child: const Text('Add')),
+        ],
+      ),
+    );
+    final name = result?.$1 ?? '';
+    final url = result?.$2 ?? '';
+    if (name.isEmpty || url.isEmpty) return;
+    final invalid = validateNodeUrl(url);
+    if (invalid != null) {
+      _snack(invalid);
+      return;
+    }
+    CustomNodeStore.add(NodeEntry(
+        name: name, url: url, network: _network, isPreset: false));
+    // Select it right away: the user just chose it, so an extra tap adds
+    // nothing. Failure to apply leaves the store entry but no selection.
+    await _selectNode(NodeEntry(
+        name: name, url: url, network: _network, isPreset: false));
+    if (mounted) setState(() {}); // refresh the directory list
+  }
+
+  Future<void> _removeCustomNode(NodeEntry entry) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Remove "${entry.name}"?'),
+        content: const Text('You can add it again at any time.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Remove')),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    CustomNodeStore.remove(entry);
+    if (mounted) setState(() {});
+    _flashSaved('Removed ${entry.name}.');
   }
 
   @override
@@ -311,10 +466,60 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const Text('Node',
                 style: TextStyle(color: Colors.white70, fontSize: 12)),
             const SizedBox(height: 8),
+
+            // ---- Node directory ----------------------------------------
+            // Presets first, then the user's custom nodes, filtered by the
+            // network of the open wallet. Every entry applies through the same
+            // applyNodeUrl path as the manual field, so the killswitch and the
+            // onion-with-Tor-off refusal cover both.
+            ...nodeDirectory(_network).map((entry) {
+              final selected = entry.url == _urlCtrl.text.trim();
+              final isOnion = entry.url.toLowerCase().contains('.onion');
+              return Card(
+                color: kCard,
+                margin: const EdgeInsets.only(bottom: 8),
+                child: ListTile(
+                  leading: Icon(
+                    selected ? Icons.radio_button_checked : Icons.radio_button_off,
+                    color: selected ? Colors.greenAccent : Colors.white54,
+                  ),
+                  title: Text(entry.name,
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                  subtitle: Text(
+                    isOnion ? '${entry.hostLabel}  •  via Tor' : entry.hostLabel,
+                    style: const TextStyle(fontSize: 11),
+                  ),
+                  trailing: entry.isPreset
+                      ? null
+                      : IconButton(
+                          icon: const Icon(Icons.delete_outline, size: 20),
+                          tooltip: 'Remove from the directory',
+                          onPressed: () => _removeCustomNode(entry),
+                        ),
+                  onTap: () => _selectNode(entry),
+                ),
+              );
+            }),
+            const SizedBox(height: 4),
+            OutlinedButton.icon(
+              onPressed: _addCustomNode,
+              icon: const Icon(Icons.add, size: 18),
+              label: const Text('Add a custom node'),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'The default node for $_network is used when no URL is set. '
+              'Onion nodes route through Tor only.',
+              style: const TextStyle(color: Colors.white54, fontSize: 11),
+            ),
+            const SizedBox(height: 8),
+
+            // Manual entry stays available: power users, new nodes before
+            // they are presets. Same Apply-to-save rule as before.
             TextField(
               controller: _urlCtrl,
               decoration: const InputDecoration(
-                labelText: 'Node URL (empty = default for the network)',
+                labelText: 'Node URL (manual entry)',
                 hintText: 'http://<your-node>.onion:9090',
                 helperText:
                     'Uses the Tor setting above. Press Apply to save this URL.',
@@ -323,9 +528,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 8),
             _nodeBusy
                 ? const Center(child: CircularProgressIndicator())
-                : FilledButton(
-                    onPressed: _applyNode,
-                    child: const Text('Apply node URL'),
+                : Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: FilledButton(
+                            onPressed: _applyNode,
+                            child: const Text('Apply URL'),
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(left: 6),
+                          child: OutlinedButton(
+                            onPressed: _nodeBusy ? null : _clearNode,
+                            child: const Text('Use default'),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
             const SizedBox(height: 24),
             SwitchListTile(
@@ -334,6 +558,74 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   'Shield mining payouts after each sync so they become spendable'),
               value: _autoShield,
               onChanged: _setAutoShield,
+            ),
+            const SizedBox(height: 24),
+
+            // ---- Mining -------------------------------------------------
+            const Text('Mining',
+                style: TextStyle(color: Colors.white70, fontSize: 12)),
+            const SizedBox(height: 8),
+            Card(
+              color: kCard,
+              margin: EdgeInsets.zero,
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(Icons.construction, size: 16,
+                            color: Colors.orangeAccent),
+                        SizedBox(width: 6),
+                        Text('Mining payout address',
+                            style: TextStyle(fontWeight: FontWeight.w600)),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'For block rewards from mining pools ONLY. Zecnero '
+                      'payments between people are shielded and go to the '
+                      'address on the Receive screen - never to this one.',
+                      style: TextStyle(color: Colors.white54, fontSize: 11),
+                    ),
+                    const SizedBox(height: 10),
+                    if (_miningAddress.isEmpty)
+                      Center(
+                        child: _miningBusy
+                            ? const CircularProgressIndicator()
+                            : FilledButton.tonal(
+                                onPressed: _loadMiningAddress,
+                                child: const Text('Show payout address'),
+                              ),
+                      )
+                    else ...[
+                      RevealText(data: _miningAddress),
+                      const SizedBox(height: 8),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          TextButton.icon(
+                            icon: const Icon(Icons.copy, size: 16),
+                            label: const Text('Copy'),
+                            onPressed: () async {
+                              await ClipboardGuard.copy(_miningAddress);
+                              _flashSaved(
+                                  'Copied - clears from the clipboard in 45s.');
+                            },
+                          ),
+                          TextButton.icon(
+                            icon: const Icon(Icons.refresh, size: 16),
+                            label: const Text('Reload'),
+                            onPressed:
+                                _miningBusy ? null : _loadMiningAddress,
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
             ),
             const SizedBox(height: 24),
             FilledButton.tonal(

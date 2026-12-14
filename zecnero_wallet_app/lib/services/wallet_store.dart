@@ -104,7 +104,9 @@ class NodeConfig {
 }
 
 /// Persists the node selection next to wallets.json. An unreadable file reads
-/// as Tor on, so a damaged file fails closed.
+/// as Tor on (fail closed), and the damaged copy is preserved as
+/// node.json.unreadable so a corruption event is diagnosable and the user's
+/// custom node is never silently destroyed by the next save.
 class NodeStore {
   static File get _file => File(p.join(AppPaths.walletDir, 'node.json'));
 
@@ -113,7 +115,16 @@ class NodeStore {
       if (!_file.existsSync()) return NodeConfig(useTor: true);
       return NodeConfig.fromJson(jsonDecode(_file.readAsStringSync()));
     } catch (_) {
+      _keepUnreadable(_file);
       return NodeConfig(useTor: true);
+    }
+  }
+
+  static void _keepUnreadable(File f) {
+    try {
+      f.copySync(p.join(f.parent.path, 'node.json.unreadable'));
+    } catch (_) {
+      // Nothing more to do: the file is still on disk.
     }
   }
 

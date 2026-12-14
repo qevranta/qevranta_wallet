@@ -67,6 +67,20 @@ class _PickerScreenState extends State<PickerScreen> {
     if (!mounted || pass == null) return;
     try {
       await WalletService.open(path: w.path, passphrase: pass);
+      // The wallet itself is the source of truth for its network — a local
+      // read with no node contact. Orphan discovery may have registered this
+      // file with the default label; if the wallet says otherwise, repair the
+      // entry so the node directory filters correctly from now on.
+      try {
+        final actual = await WalletService.network();
+        if (actual != w.network) {
+          WalletStore.add(
+              WalletEntry(name: w.name, path: w.path, network: actual));
+        }
+      } catch (_) {
+        // Wallet busy or the read failed: the label stays as-is. Harmless -
+        // the next successful unlock retries the repair.
+      }
       if (!mounted) return;
       Navigator.push(
           context, MaterialPageRoute(builder: (_) => const HomeScreen()));

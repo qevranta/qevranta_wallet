@@ -107,22 +107,5 @@ install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
 
-# Bundled Tor client: arti 2.8.0, which is built on arti-client 0.48.0, the same
-# library version the Android build pins. The binary is git-ignored and must be
-# staged at windows/bin/arti.exe by scripts/fetch-arti.ps1.
-#
-# Fail closed: a Profile or Release bundle is refused without arti.exe. Debug
-# builds still succeed with a warning, and the app's killswitch blocks traffic
-# at runtime with a message naming the file.
-set(ZECNERO_ARTI_BIN "${CMAKE_CURRENT_SOURCE_DIR}/bin/arti.exe")
-install(CODE "
-  if((NOT CMAKE_INSTALL_CONFIG_NAME OR CMAKE_INSTALL_CONFIG_NAME MATCHES \"^(Profile|Release)$\") AND NOT EXISTS \"${ZECNERO_ARTI_BIN}\")
-    message(FATAL_ERROR \"arti.exe is not staged at ${ZECNERO_ARTI_BIN}. Run scripts/fetch-arti.ps1 first. Refusing to build a Profile or Release bundle without the Tor client.\")
-  endif()
-  " COMPONENT Runtime)
-if(EXISTS "${ZECNERO_ARTI_BIN}")
-  install(FILES "${ZECNERO_ARTI_BIN}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    COMPONENT Runtime)
-else()
-  message(WARNING "arti.exe is not staged at ${ZECNERO_ARTI_BIN}. Desktop Tor will not start in Debug builds.")
-endif()
+# Tor runs in-process (rust/tor-embedded, linked into the Rust cdylib), so no
+# external arti.exe is bundled anymore. Nothing to stage here.

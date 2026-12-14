@@ -35,12 +35,7 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
       });
     } catch (e) {
       if (!mounted) return;
-      final msg = '$e';
-      if (msg.contains('syncing') || msg.contains('busy')) {
-        setState(() => _status = 'Wallet is syncing. Address will be available when sync finishes.');
-      } else {
-        setState(() => _status = 'Error: $e');
-      }
+      setState(() => _status = 'Error: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -78,6 +73,24 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
             Text(_status,
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white70, fontSize: 12)),
+            const Divider(height: 32),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const Icon(Icons.construction,
+                    size: 14, color: Colors.white54),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    'Mining pool payouts use a different address. '
+                    'Find it in Settings > Mining.',
+                    textAlign: TextAlign.center,
+                    style:
+                        const TextStyle(color: Colors.white54, fontSize: 11),
+                  ),
+                ),
+              ],
+            ),
           ]),
         ),
       ),

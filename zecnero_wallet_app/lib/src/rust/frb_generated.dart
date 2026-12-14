@@ -69,7 +69,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1417645614;
+  int get rustContentHash => -1684153932;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -119,6 +119,12 @@ abstract class RustLibApi extends BaseApi {
   });
 
   Future<bool> crateApiSimpleWalletIsSyncing();
+
+  Future<WalletBalance> crateApiSimpleWalletLocalBalance();
+
+  Future<String> crateApiSimpleWalletMiningAddress();
+
+  Future<String> crateApiSimpleWalletNetwork();
 
   Future<String> crateApiSimpleWalletOpen({
     required String path,
@@ -592,6 +598,87 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "wallet_is_syncing", argNames: []);
 
   @override
+  Future<WalletBalance> crateApiSimpleWalletLocalBalance() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 15,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_wallet_balance,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSimpleWalletLocalBalanceConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSimpleWalletLocalBalanceConstMeta =>
+      const TaskConstMeta(debugName: "wallet_local_balance", argNames: []);
+
+  @override
+  Future<String> crateApiSimpleWalletMiningAddress() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 16,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSimpleWalletMiningAddressConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSimpleWalletMiningAddressConstMeta =>
+      const TaskConstMeta(debugName: "wallet_mining_address", argNames: []);
+
+  @override
+  Future<String> crateApiSimpleWalletNetwork() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 17,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSimpleWalletNetworkConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSimpleWalletNetworkConstMeta =>
+      const TaskConstMeta(debugName: "wallet_network", argNames: []);
+
+  @override
   Future<String> crateApiSimpleWalletOpen({
     required String path,
     required String passphrase,
@@ -605,7 +692,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 15,
+            funcId: 18,
             port: port_,
           );
         },
@@ -639,7 +726,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 19,
             port: port_,
           );
         },
@@ -676,7 +763,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 20,
             port: port_,
           );
         },
@@ -706,7 +793,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 21,
             port: port_,
           );
         },
@@ -734,7 +821,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 22,
             port: port_,
           );
         },
@@ -772,7 +859,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 23,
             port: port_,
           );
         },
@@ -802,7 +889,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 24,
             port: port_,
           );
         },
@@ -836,7 +923,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 22,
+            funcId: 25,
             port: port_,
           );
         },
@@ -865,7 +952,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 26,
             port: port_,
           );
         },
@@ -892,7 +979,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 24,
+            funcId: 27,
             port: port_,
           );
         },
@@ -919,7 +1006,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 25,
+            funcId: 28,
             port: port_,
           );
         },
@@ -946,7 +1033,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 29,
             port: port_,
           );
         },
@@ -973,7 +1060,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 27,
+            funcId: 30,
             port: port_,
           );
         },
@@ -1003,7 +1090,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 28,
+            funcId: 31,
             port: port_,
           );
         },
@@ -1222,10 +1309,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return WalletBalance(
       spendableZmr: dco_decode_String(arr[0]),
-      orchardZmr: dco_decode_String(arr[1]),
-      totalZmr: dco_decode_String(arr[2]),
-      coinbaseShieldOnlyZmr: dco_decode_String(arr[3]),
-      immatureZmr: dco_decode_String(arr[4]),
+      pendingZmr: dco_decode_String(arr[1]),
+      maturingZmr: dco_decode_String(arr[2]),
+      shieldableZmr: dco_decode_String(arr[3]),
+      saplingFrozenZmr: dco_decode_String(arr[4]),
       tipHeight: dco_decode_u_32(arr[5]),
     );
   }
@@ -1457,17 +1544,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   WalletBalance sse_decode_wallet_balance(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_spendableZmr = sse_decode_String(deserializer);
-    var var_orchardZmr = sse_decode_String(deserializer);
-    var var_totalZmr = sse_decode_String(deserializer);
-    var var_coinbaseShieldOnlyZmr = sse_decode_String(deserializer);
-    var var_immatureZmr = sse_decode_String(deserializer);
+    var var_pendingZmr = sse_decode_String(deserializer);
+    var var_maturingZmr = sse_decode_String(deserializer);
+    var var_shieldableZmr = sse_decode_String(deserializer);
+    var var_saplingFrozenZmr = sse_decode_String(deserializer);
     var var_tipHeight = sse_decode_u_32(deserializer);
     return WalletBalance(
       spendableZmr: var_spendableZmr,
-      orchardZmr: var_orchardZmr,
-      totalZmr: var_totalZmr,
-      coinbaseShieldOnlyZmr: var_coinbaseShieldOnlyZmr,
-      immatureZmr: var_immatureZmr,
+      pendingZmr: var_pendingZmr,
+      maturingZmr: var_maturingZmr,
+      shieldableZmr: var_shieldableZmr,
+      saplingFrozenZmr: var_saplingFrozenZmr,
       tipHeight: var_tipHeight,
     );
   }
@@ -1673,10 +1760,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   void sse_encode_wallet_balance(WalletBalance self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_String(self.spendableZmr, serializer);
-    sse_encode_String(self.orchardZmr, serializer);
-    sse_encode_String(self.totalZmr, serializer);
-    sse_encode_String(self.coinbaseShieldOnlyZmr, serializer);
-    sse_encode_String(self.immatureZmr, serializer);
+    sse_encode_String(self.pendingZmr, serializer);
+    sse_encode_String(self.maturingZmr, serializer);
+    sse_encode_String(self.shieldableZmr, serializer);
+    sse_encode_String(self.saplingFrozenZmr, serializer);
     sse_encode_u_32(self.tipHeight, serializer);
   }
 

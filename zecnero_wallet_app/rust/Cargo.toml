@@ -3,7 +3,6 @@
 [package]
 name = "rust_lib_zecnero_wallet_app"
 version = "0.1.0"
-license = "MIT"
 edition = "2021"
 
 [lib]

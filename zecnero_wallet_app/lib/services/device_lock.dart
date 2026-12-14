@@ -25,8 +25,7 @@ class DeviceLockStore {
   }
 
   static void save(bool enabled) {
-    _file.parent.createSync(recursive: true);
-    _file.writeAsStringSync(jsonEncode({'enabled': enabled}));
+    AppPaths.writeAtomic(_file, jsonEncode({'enabled': enabled}));
   }
 }
 

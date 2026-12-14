@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1417645614;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1684153932;
 
 // Section: executor
 
@@ -392,7 +392,7 @@ fn wire__crate__api__simple__wallet_export_backup_impl(
     rust_vec_len_: i32,
     data_len_: i32,
 ) {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
             debug_name: "wallet_export_backup",
             port: Some(port_),
@@ -411,14 +411,18 @@ fn wire__crate__api__simple__wallet_export_backup_impl(
             let api_wallet_passphrase = <String>::sse_decode(&mut deserializer);
             let api_backup_passphrase = <String>::sse_decode(&mut deserializer);
             deserializer.end();
-            move |context| {
-                transform_result_sse::<_, String>((move || {
-                    let output_ok = crate::api::simple::wallet_export_backup(
-                        api_wallet_passphrase,
-                        api_backup_passphrase,
-                    )?;
-                    std::result::Result::Ok(output_ok)
-                })())
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::api::simple::wallet_export_backup(
+                            api_wallet_passphrase,
+                            api_backup_passphrase,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
             }
         },
     )
@@ -522,6 +526,105 @@ fn wire__crate__api__simple__wallet_is_syncing_impl(
             move |context| {
                 transform_result_sse::<_, ()>((move || {
                     let output_ok = Ok::<_, ()>(crate::api::simple::wallet_is_syncing())?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__simple__wallet_local_balance_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "wallet_local_balance",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::simple::wallet_local_balance()?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__simple__wallet_mining_address_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "wallet_mining_address",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok = crate::api::simple::wallet_mining_address().await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__api__simple__wallet_network_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "wallet_network",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::simple::wallet_network()?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -1020,7 +1123,7 @@ fn wire__crate__api__simple__wallet_verify_passphrase_impl(
     rust_vec_len_: i32,
     data_len_: i32,
 ) {
-    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
         flutter_rust_bridge::for_generated::TaskInfo {
             debug_name: "wallet_verify_passphrase",
             port: Some(port_),
@@ -1038,11 +1141,15 @@ fn wire__crate__api__simple__wallet_verify_passphrase_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_passphrase = <String>::sse_decode(&mut deserializer);
             deserializer.end();
-            move |context| {
-                transform_result_sse::<_, String>((move || {
-                    let output_ok = crate::api::simple::wallet_verify_passphrase(api_passphrase)?;
-                    std::result::Result::Ok(output_ok)
-                })())
+            move |context| async move {
+                transform_result_sse::<_, String>(
+                    (move || async move {
+                        let output_ok =
+                            crate::api::simple::wallet_verify_passphrase(api_passphrase).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
             }
         },
     )
@@ -1289,17 +1396,17 @@ impl SseDecode for crate::api::simple::WalletBalance {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_spendableZmr = <String>::sse_decode(deserializer);
-        let mut var_orchardZmr = <String>::sse_decode(deserializer);
-        let mut var_totalZmr = <String>::sse_decode(deserializer);
-        let mut var_coinbaseShieldOnlyZmr = <String>::sse_decode(deserializer);
-        let mut var_immatureZmr = <String>::sse_decode(deserializer);
+        let mut var_pendingZmr = <String>::sse_decode(deserializer);
+        let mut var_maturingZmr = <String>::sse_decode(deserializer);
+        let mut var_shieldableZmr = <String>::sse_decode(deserializer);
+        let mut var_saplingFrozenZmr = <String>::sse_decode(deserializer);
         let mut var_tipHeight = <u32>::sse_decode(deserializer);
         return crate::api::simple::WalletBalance {
             spendable_zmr: var_spendableZmr,
-            orchard_zmr: var_orchardZmr,
-            total_zmr: var_totalZmr,
-            coinbase_shield_only_zmr: var_coinbaseShieldOnlyZmr,
-            immature_zmr: var_immatureZmr,
+            pending_zmr: var_pendingZmr,
+            maturing_zmr: var_maturingZmr,
+            shieldable_zmr: var_shieldableZmr,
+            sapling_frozen_zmr: var_saplingFrozenZmr,
             tip_height: var_tipHeight,
         };
     }
@@ -1341,31 +1448,38 @@ fn pde_ffi_dispatcher_primary_impl(
         }
         13 => wire__crate__api__simple__wallet_history_impl(port, ptr, rust_vec_len, data_len),
         14 => wire__crate__api__simple__wallet_is_syncing_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__simple__wallet_open_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__simple__wallet_parse_backup_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__simple__wallet_preview_send_impl(port, ptr, rust_vec_len, data_len),
-        18 => {
+        15 => {
+            wire__crate__api__simple__wallet_local_balance_impl(port, ptr, rust_vec_len, data_len)
+        }
+        16 => {
+            wire__crate__api__simple__wallet_mining_address_impl(port, ptr, rust_vec_len, data_len)
+        }
+        17 => wire__crate__api__simple__wallet_network_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__simple__wallet_open_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__simple__wallet_parse_backup_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__simple__wallet_preview_send_impl(port, ptr, rust_vec_len, data_len),
+        21 => {
             wire__crate__api__simple__wallet_receive_address_impl(port, ptr, rust_vec_len, data_len)
         }
-        19 => wire__crate__api__simple__wallet_rescan_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__simple__wallet_restore_impl(port, ptr, rust_vec_len, data_len),
-        21 => {
+        22 => wire__crate__api__simple__wallet_rescan_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__simple__wallet_restore_impl(port, ptr, rust_vec_len, data_len),
+        24 => {
             wire__crate__api__simple__wallet_scan_progress_impl(port, ptr, rust_vec_len, data_len)
         }
-        22 => wire__crate__api__simple__wallet_send_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__simple__wallet_shield_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__simple__wallet_spendable_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__simple__wallet_sync_and_balance_impl(
+        25 => wire__crate__api__simple__wallet_send_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__simple__wallet_shield_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__simple__wallet_spendable_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__simple__wallet_sync_and_balance_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        26 => wire__crate__api__simple__wallet_sync_state_impl(port, ptr, rust_vec_len, data_len),
-        27 => {
+        29 => wire__crate__api__simple__wallet_sync_state_impl(port, ptr, rust_vec_len, data_len),
+        30 => {
             wire__crate__api__simple__wallet_unified_address_impl(port, ptr, rust_vec_len, data_len)
         }
-        28 => wire__crate__api__simple__wallet_verify_passphrase_impl(
+        31 => wire__crate__api__simple__wallet_verify_passphrase_impl(
             port,
             ptr,
             rust_vec_len,
@@ -1554,10 +1668,10 @@ impl flutter_rust_bridge::IntoDart for crate::api::simple::WalletBalance {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.spendable_zmr.into_into_dart().into_dart(),
-            self.orchard_zmr.into_into_dart().into_dart(),
-            self.total_zmr.into_into_dart().into_dart(),
-            self.coinbase_shield_only_zmr.into_into_dart().into_dart(),
-            self.immature_zmr.into_into_dart().into_dart(),
+            self.pending_zmr.into_into_dart().into_dart(),
+            self.maturing_zmr.into_into_dart().into_dart(),
+            self.shieldable_zmr.into_into_dart().into_dart(),
+            self.sapling_frozen_zmr.into_into_dart().into_dart(),
             self.tip_height.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -1758,10 +1872,10 @@ impl SseEncode for crate::api::simple::WalletBalance {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.spendable_zmr, serializer);
-        <String>::sse_encode(self.orchard_zmr, serializer);
-        <String>::sse_encode(self.total_zmr, serializer);
-        <String>::sse_encode(self.coinbase_shield_only_zmr, serializer);
-        <String>::sse_encode(self.immature_zmr, serializer);
+        <String>::sse_encode(self.pending_zmr, serializer);
+        <String>::sse_encode(self.maturing_zmr, serializer);
+        <String>::sse_encode(self.shieldable_zmr, serializer);
+        <String>::sse_encode(self.sapling_frozen_zmr, serializer);
         <u32>::sse_encode(self.tip_height, serializer);
     }
 }

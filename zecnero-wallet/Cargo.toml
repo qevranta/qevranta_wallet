@@ -72,7 +72,10 @@ tempfile = "3"
 libc = "0.2"
 
 [patch.crates-io]
-zcash_protocol = { path = "../zecnerod/vendor/zcash_protocol" }
+# Vendored fork carrying Zecnero consensus constants (branch ID 0x01524D5A,
+# N1/N3/nu/nutest prefixes). Kept at the repo root; a previous path pointed
+# at ../zecnerod which never existed in this repository.
+zcash_protocol = { path = "../vendor/zcash_protocol" }
 
 [profile.dev]
 debug = 0

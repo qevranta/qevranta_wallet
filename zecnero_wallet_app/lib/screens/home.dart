@@ -6,7 +6,7 @@ import '../main.dart';
 import '../services/security.dart';
 import '../services/wallet_service.dart';
 import '../services/wallet_store.dart';
-import '../src/rust/api/simple.dart' show TxHistoryEntry;
+import '../src/rust/api/simple.dart' show TxHistoryEntry, WalletBalance;
 import '../widgets/brand.dart';
 import '../widgets/reveal.dart';
 import '../widgets/tor_status.dart';
@@ -23,12 +23,11 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   String _address = '';
-  String _balanceTotal = '';
-  String _balanceDetail = '';
   String _progress = '';
   String _status = 'Tap "Sync" to load your balance.';
   bool _busy = false;
   bool _balanceHidden = false;
+  WalletBalance? _bal;
   Timer? _poll;
   Timer? _torPoll;
   TorSummary? _tor;
@@ -40,6 +39,7 @@ class _HomeScreenState extends State<HomeScreen> {
     // The balance is shown here: keep it out of screenshots and the recents preview.
     ScreenSecurity.enable();
     _refreshTor();
+    _refreshLocal();
     _torPoll = Timer.periodic(const Duration(seconds: 3), (_) => _refreshTor());
   }
 
@@ -56,6 +56,15 @@ class _HomeScreenState extends State<HomeScreen> {
     if (mounted) setState(() => _tor = s);
   }
 
+  /// Reads the balance the wallet already holds. No network, so it is safe at any
+  /// time. Keeps what is on screen if the wallet is busy or closed.
+  Future<void> _refreshLocal() async {
+    try {
+      final b = await WalletService.localBalance();
+      if (mounted) setState(() => _bal = b);
+    } catch (_) {}
+  }
+
   Future<void> _openSettings() async {
     await Navigator.push(
         context, MaterialPageRoute(builder: (_) => const SettingsScreen()));
@@ -63,9 +72,13 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   /// Receive and Send must be photographable and shareable (QR codes), so
-  /// protection is lifted while they are open and restored on return.
-  Future<void> _openExempt(Widget page) => ScreenSecurity.exempt(() =>
-      Navigator.push(context, MaterialPageRoute(builder: (_) => page)));
+  /// protection is lifted while they are open and restored on return. The balance
+  /// is refreshed on return, since a send changes it.
+  Future<void> _openExempt(Widget page) async {
+    await ScreenSecurity.exempt(() =>
+        Navigator.push(context, MaterialPageRoute(builder: (_) => page)));
+    await _refreshLocal();
+  }
 
   void _startPolling() {
     _poll?.cancel();
@@ -76,8 +89,16 @@ class _HomeScreenState extends State<HomeScreen> {
           final pct = p.target > 0
               ? ((p.scanned * 100) ~/ p.target).clamp(0, 100)
               : 0;
-          setState(() => _progress =
-              'Scanning block ${p.scanned} of ${p.target} ($pct%)');
+          setState(() {
+            _progress =
+                'Scanning block ${p.scanned} of ${p.target} ($pct%)';
+            // The node is answering and blocks are flowing: the initial
+            // "Connecting to node..." label is stale once scanning starts.
+            if (p.target > 0 &&
+                _status.startsWith('Connecting')) {
+              _status = 'Connected. Syncing...';
+            }
+          });
         }
       } catch (e) {
         if (mounted && e.toString().contains('syncing')) {
@@ -115,12 +136,7 @@ class _HomeScreenState extends State<HomeScreen> {
       final hist = await WalletService.history(limit: 50);
       if (!mounted) return;
       setState(() {
-        _balanceTotal = '${bal.totalZmr} ZMR';
-        _balanceDetail = 'Spendable: ${bal.spendableZmr} ZMR\n'
-            'Orchard: ${bal.orchardZmr} ZMR\n'
-            'Shieldable (coinbase): ${bal.coinbaseShieldOnlyZmr} ZMR\n'
-            'Maturing: ${bal.immatureZmr} ZMR\n'
-            'Tip: ${bal.tipHeight}';
+        _bal = bal;
         _address = addr;
         _history = hist;
         _status = 'Synced.';
@@ -140,6 +156,7 @@ class _HomeScreenState extends State<HomeScreen> {
         });
       } catch (_) {}
       await _autoShieldIfNeeded();
+      await _refreshLocal();
     } on KillswitchException catch (e) {
       if (mounted) setState(() => _status = e.message);
     } catch (e) {
@@ -193,6 +210,7 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted) setState(() => _status = 'Nothing to shield: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
+      await _refreshLocal();
       await _refreshTor();
     }
   }
@@ -206,11 +224,91 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  String _amount(String zmr, bool hidden) => hidden ? '••••••' : zmr;
+
+  Widget _balanceRow(String label, String value, String note) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(label, style: const TextStyle(fontSize: 13)),
+            Text(note, style: const TextStyle(color: Colors.white54, fontSize: 11)),
+          ]),
+        ),
+        const SizedBox(width: 8),
+        Text('$value ZMR',
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+      ]),
+    );
+  }
+
+  Widget _balanceCard(WalletBalance b) {
+    final hidden = _balanceHidden;
+    final frozen = double.tryParse(b.saplingFrozenZmr) ?? 0;
+    return GestureDetector(
+      onTap: () => setState(() => _balanceHidden = !_balanceHidden),
+      child: Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+            color: kCard, borderRadius: BorderRadius.circular(12)),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Text('Balance',
+              style: TextStyle(color: Colors.white70, fontSize: 12)),
+          const SizedBox(height: 10),
+          Row(children: [
+            const ZmrCoin(size: 32),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('${_amount(b.spendableZmr, hidden)} ZMR',
+                    style: const TextStyle(
+                        fontSize: 22, fontWeight: FontWeight.bold)),
+                const Text('Spendable now',
+                    style: TextStyle(color: Colors.white54, fontSize: 11)),
+              ]),
+            ),
+          ]),
+          const SizedBox(height: 16),
+          _balanceRow(
+              'Pending',
+              _amount(b.pendingZmr, hidden),
+              'Change from your sends, not yet confirmed. Incoming payments appear once confirmed.'),
+          _balanceRow('Maturing', _amount(b.maturingZmr, hidden),
+              'Mined coins under 100 confirmations.'),
+          _balanceRow('Shieldable', _amount(b.shieldableZmr, hidden),
+              'Mature mined coins. Shield them to spend.'),
+          if (frozen > 0) ...[
+            const SizedBox(height: 4),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.orangeAccent.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.orangeAccent),
+              ),
+              child: Text(
+                '${_amount(b.saplingFrozenZmr, hidden)} ZMR in Sapling notes can no longer be spent on this network. Testnet coins only.',
+                style: const TextStyle(fontSize: 11),
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Text(
+            'As of block ${b.tipHeight}. Tap to ${hidden ? 'reveal' : 'hide'}.',
+            style: const TextStyle(color: Colors.white54, fontSize: 11),
+          ),
+        ]),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = _tor;
     final blocked = t != null &&
         (t.state == TorState.blocked || t.state == TorState.error);
+    final bal = _bal;
 
     return Scaffold(
       appBar: AppBar(
@@ -259,6 +357,12 @@ class _HomeScreenState extends State<HomeScreen> {
             Text(_progress, style: const TextStyle(color: Colors.white54)),
           ],
           const SizedBox(height: 24),
+          if (bal != null)
+            _balanceCard(bal)
+          else
+            const Text('No balance yet. Press Sync to load it.',
+                style: TextStyle(color: Colors.white54, fontSize: 12)),
+          const SizedBox(height: 16),
           Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
@@ -268,47 +372,6 @@ class _HomeScreenState extends State<HomeScreen> {
                   style: TextStyle(color: Colors.white70, fontSize: 12)),
               const SizedBox(height: 6),
               Text(_status),
-              if (_balanceTotal.isNotEmpty) ...[
-                const SizedBox(height: 16),
-                const Text('Balance',
-                    style: TextStyle(color: Colors.white70, fontSize: 12)),
-                const SizedBox(height: 8),
-                GestureDetector(
-                  onTap: () => setState(() => _balanceHidden = !_balanceHidden),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      const ZmrCoin(size: 32),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: _balanceHidden
-                            ? const Text(
-                                '...... (tap to reveal)',
-                                style: TextStyle(
-                                    fontSize: 18, fontWeight: FontWeight.bold),
-                              )
-                            : Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    _balanceTotal,
-                                    style: const TextStyle(
-                                        fontSize: 18,
-                                        fontWeight: FontWeight.bold),
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    _balanceDetail,
-                                    style: const TextStyle(
-                                        fontSize: 12, color: Colors.white70),
-                                  ),
-                                ],
-                              ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
               if (_address.isNotEmpty) ...[
                 const SizedBox(height: 16),
                 const Text('Unified address',

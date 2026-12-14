@@ -7,10 +7,12 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `build_rpc`, `network_name`, `parse_network`, `server_for`
+// These functions are ignored because they are not marked as `pub`: `apply_selection`, `balance_view`, `build_rpc`, `dead_config`, `ensure_route`, `network_name`, `parse_network`, `put_back`, `refuse_onion_without_tor`, `server_for`, `take_wallet`, `timeout_for`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`
 
 /// Set the node the wallet talks to, and whether to route it through Tor.
+/// Refused while the wallet is busy, and refused for an onion node with Tor off.
+/// On refusal nothing changes.
 Future<String> setNode({String? url, required bool useTor}) =>
     RustLib.instance.api.crateApiSimpleSetNode(url: url, useTor: useTor);
 
@@ -23,6 +25,11 @@ Future<String> stopTor() => RustLib.instance.api.crateApiSimpleStopTor();
 
 Future<String> walletClose() =>
     RustLib.instance.api.crateApiSimpleWalletClose();
+
+/// The network of the open wallet, for filtering the node directory in
+/// Settings. Local only: no node call, and the wallet is only borrowed.
+Future<String> walletNetwork() =>
+    RustLib.instance.api.crateApiSimpleWalletNetwork();
 
 Future<String> walletCreate({
   required String path,
@@ -62,11 +69,23 @@ Future<String> walletUnifiedAddress() =>
 Future<String> walletReceiveAddress() =>
     RustLib.instance.api.crateApiSimpleWalletReceiveAddress();
 
+/// The wallet's transparent (P2PKH) receive address: what a mining pool pays
+/// its block rewards to. Derived from the wallet key, no node call, and the
+/// address does not change until it has been used. This is NOT a payment
+/// address - Zecnero payments are shielded; transparent addresses only
+/// receive mined coins (see Wallet::receive_address, API v3).
+Future<String> walletMiningAddress() =>
+    RustLib.instance.api.crateApiSimpleWalletMiningAddress();
+
 /// Exports the unified address + VIEWING key only (uivk). Upstream zecnero-wallet
 /// exposes no spend-key export (only export_viewing_keys at wallet.rs:588), so
 /// spend authority cannot leave the wallet through this API. Passphrase is
 /// re-confirmed against the wallet KDF on the Rust side; wrong passphrase fails
 /// closed. Present as high-consequence in the UI.
+///
+/// KDF note: export_viewing_keys re-runs the wallet KDF (Argon2id — slow by
+/// design), so it runs on spawn_blocking like wallet_open: an inline call would
+/// stall the shared async executor that serves every other FFI call.
 Future<ExportBundle> walletExportBundle({required String passphrase}) => RustLib
     .instance
     .api
@@ -77,6 +96,8 @@ Future<List<TxHistoryEntry>> walletHistory({required int limit}) =>
     RustLib.instance.api.crateApiSimpleWalletHistory(limit: limit);
 
 /// Fee + input preview for the confirm dialog, WITHOUT broadcasting.
+/// Does not hold the wallet mutex during the preview computation, the same
+/// way wallet_send does, so a slow preview cannot block other calls.
 Future<SendFeePreview> walletPreviewSend({
   required String to,
   required String amountZmr,
@@ -101,6 +122,11 @@ Future<SyncState> walletSyncState() =>
 Future<String> walletRescan({int? birthday}) =>
     RustLib.instance.api.crateApiSimpleWalletRescan(birthday: birthday);
 
+/// The balance from the last sync, without touching the node. While a sync or send holds
+/// the wallet, it reports that instead.
+Future<WalletBalance> walletLocalBalance() =>
+    RustLib.instance.api.crateApiSimpleWalletLocalBalance();
+
 /// True while a sync is running - lets the UI distinguish "busy" from "closed".
 Future<bool> walletIsSyncing() =>
     RustLib.instance.api.crateApiSimpleWalletIsSyncing();
@@ -124,16 +150,21 @@ Future<String> walletShield() =>
 Future<String> formatZmrString({required BigInt zatoshis}) =>
     RustLib.instance.api.crateApiSimpleFormatZmrString(zatoshis: zatoshis);
 
-/// Hand the embedded Tor the app-private data directory. Android calls this
-/// with path_provider's application support directory before the first start,
-/// because the embedded client stores its state path once per process.
-/// Desktop ignores it: the external arti binary manages its own directories.
+/// Hand the embedded Tor the app-private data directory. Must run before the
+/// first start: the embedded client stores its state path once per process.
+/// Every platform uses the embedded client now, so every platform stages a
+/// directory (path_provider's application support directory on Android; the
+/// wallet's app-data directory on desktop).
 Future<String> torSetDatadir({required String path}) =>
     RustLib.instance.api.crateApiSimpleTorSetDatadir(path: path);
 
 /// Export an encrypted seed backup. Needs the wallet passphrase, because the
 /// seed is revealed only after it verifies, and a separate backup passphrase.
 /// Returns the envelope JSON; Dart writes it to a file.
+///
+/// KDF note: reveal_seed re-runs the wallet KDF (Argon2id — slow by design) and
+/// the backup seal derives its own key too, so both run on spawn_blocking like
+/// wallet_open: an inline call would stall the shared async executor.
 Future<String> walletExportBackup({
   required String walletPassphrase,
   required String backupPassphrase,
@@ -155,6 +186,10 @@ Future<BackupInfo> walletParseBackup({
 /// a send on desktop. Reuses the reveal gate: the seed is returned only when the
 /// passphrase verifies, and it is dropped (zeroized) at once. Fails closed: any
 /// error reads as not confirmed.
+///
+/// KDF note: reveal_seed re-runs the wallet KDF (Argon2id — slow by design), so
+/// it runs on spawn_blocking like wallet_open: an inline call would stall the
+/// shared async executor that serves every other FFI call.
 Future<bool> walletVerifyPassphrase({required String passphrase}) => RustLib
     .instance
     .api
@@ -372,29 +407,39 @@ class TxHistoryEntry {
 }
 
 class WalletBalance {
+  /// Confirmed Orchard funds not locked by a pending send, plus Sapling before NU2 on the
+  /// Testnet. What a send can use now.
   final String spendableZmr;
-  final String orchardZmr;
-  final String totalZmr;
-  final String coinbaseShieldOnlyZmr;
-  final String immatureZmr;
+
+  /// Change from our own unconfirmed sends.
+  final String pendingZmr;
+
+  /// Mined coins that are not yet mature (under 100 confirmations).
+  final String maturingZmr;
+
+  /// Mature transparent coins that must be shielded before they can be spent.
+  final String shieldableZmr;
+
+  /// Sapling funds that can no longer be spent (the Testnet after NU2).
+  final String saplingFrozenZmr;
   final int tipHeight;
 
   const WalletBalance({
     required this.spendableZmr,
-    required this.orchardZmr,
-    required this.totalZmr,
-    required this.coinbaseShieldOnlyZmr,
-    required this.immatureZmr,
+    required this.pendingZmr,
+    required this.maturingZmr,
+    required this.shieldableZmr,
+    required this.saplingFrozenZmr,
     required this.tipHeight,
   });
 
   @override
   int get hashCode =>
       spendableZmr.hashCode ^
-      orchardZmr.hashCode ^
-      totalZmr.hashCode ^
-      coinbaseShieldOnlyZmr.hashCode ^
-      immatureZmr.hashCode ^
+      pendingZmr.hashCode ^
+      maturingZmr.hashCode ^
+      shieldableZmr.hashCode ^
+      saplingFrozenZmr.hashCode ^
       tipHeight.hashCode;
 
   @override
@@ -403,9 +448,9 @@ class WalletBalance {
       other is WalletBalance &&
           runtimeType == other.runtimeType &&
           spendableZmr == other.spendableZmr &&
-          orchardZmr == other.orchardZmr &&
-          totalZmr == other.totalZmr &&
-          coinbaseShieldOnlyZmr == other.coinbaseShieldOnlyZmr &&
-          immatureZmr == other.immatureZmr &&
+          pendingZmr == other.pendingZmr &&
+          maturingZmr == other.maturingZmr &&
+          shieldableZmr == other.shieldableZmr &&
+          saplingFrozenZmr == other.saplingFrozenZmr &&
           tipHeight == other.tipHeight;
 }

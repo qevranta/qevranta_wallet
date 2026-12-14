@@ -24,14 +24,11 @@ type ProgressReader = Arc<dyn Fn() -> (u32, u32) + Send + Sync>;
 static LIVE_PROGRESS: once_cell::sync::Lazy<Mutex<Option<ProgressReader>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(None));
 
-/// The SOCKS5 proxy the wallet uses when routing through Tor.
-#[allow(dead_code)]
-const TOR_PROXY: &str = "socks5://127.0.0.1:9052";
-
-/// Mainnet's default node. Set this to the Qevranta mainnet onion, for example
-/// Some("http://<onion>:9091"), on the day it exists. Until then mainnet create
-/// and sync fail with a clear message.
-const MAINNET_DEFAULT_NODE: Option<&str> = Some("http://cjyw4wz3azc7iuif4z6xnatcnxz2ukgj7patjqhxfx2g3rwchabumgad.onion:9091");
+/// Mainnet's default node: the Qevranta mainnet onion on the VPS (gateway on
+/// 127.0.0.1:9091, forwarded by Tor). An onion address, so it works only with
+/// Tor routing - which the wallet refuses to turn off for onions anyway.
+const MAINNET_DEFAULT_NODE: Option<&str> =
+    Some("http://cjyw4wz3azc7iuif4z6xnatcnxz2ukgj7patjqhxfx2g3rwchabumgad.onion:9091");
 
 #[derive(Clone)]
 pub struct NodeSelection {
@@ -49,11 +46,17 @@ static NODE_SELECTION: once_cell::sync::Lazy<Mutex<NodeSelection>> =
     once_cell::sync::Lazy::new(|| Mutex::new(NodeSelection::default()));
 
 pub struct WalletBalance {
+    /// Confirmed Orchard funds not locked by a pending send, plus Sapling before NU2 on the
+    /// Testnet. What a send can use now.
     pub spendable_zmr: String,
-    pub orchard_zmr: String,
-    pub total_zmr: String,
-    pub coinbase_shield_only_zmr: String,
-    pub immature_zmr: String,
+    /// Change from our own unconfirmed sends.
+    pub pending_zmr: String,
+    /// Mined coins that are not yet mature (under 100 confirmations).
+    pub maturing_zmr: String,
+    /// Mature transparent coins that must be shielded before they can be spent.
+    pub shieldable_zmr: String,
+    /// Sapling funds that can no longer be spent (the Testnet after NU2).
+    pub sapling_frozen_zmr: String,
     pub tip_height: u32,
 }
 
@@ -127,31 +130,47 @@ fn dead_config() -> RpcConfig {
     }
 }
 
+/// Request timeout by destination: onion rendezvous can far exceed a normal
+/// RPC call, so onion nodes get more time than Tor's CONNECT_TIMEOUT (120s)
+/// to allow slow circuits to complete before ureq gives up. Matches the
+/// timeout_secs field type in RpcConfig.
+fn timeout_for(url: &str) -> u64 {
+    if url.to_ascii_lowercase().contains(".onion") { 120 } else { 30 }
+}
+
 fn build_rpc(url: Option<&String>, use_tor: bool, network: &Network) -> Result<RpcConfig, String> {
     let cfg = match url {
-        Some(u) => RpcConfig {
-            url: u.trim().trim_end_matches('/').to_string(),
-            cookie_path: None,
-            timeout_secs: 30,
-            mode: NodeMode::Custom,
-            socks_proxy_url: if use_tor { crate::tor_proxy::tor_proxy() } else { None },
-        },
+        Some(u) => {
+            let trimmed = u.trim().trim_end_matches('/').to_string();
+            RpcConfig {
+                url: trimmed.clone(),
+                cookie_path: None,
+                timeout_secs: timeout_for(&trimmed),
+                mode: NodeMode::Custom,
+                socks_proxy_url: if use_tor { crate::tor_proxy::tor_proxy() } else { None },
+            }
+        }
         None => {
             let mut c = match network {
                 Network::Mainnet => match MAINNET_DEFAULT_NODE {
-                    Some(onion) => RpcConfig {
-                        url: onion.to_string(),
-                        cookie_path: None,
-                        timeout_secs: 30,
-                        mode: NodeMode::Custom,
-                        socks_proxy_url: None,
-                    },
+                    Some(onion) => {
+                        let mut c = RpcConfig {
+                            url: onion.to_string(),
+                            cookie_path: None,
+                            timeout_secs: timeout_for(onion),
+                            mode: NodeMode::Custom,
+                            socks_proxy_url: None,
+                        };
+                        c.socks_proxy_url = None;
+                        c
+                    }
                     None => {
                         return Err("mainnet has no default node yet - set one in Settings, or wait for the Qevranta mainnet onion.".into())
                     }
                 },
                 _ => RpcConfig::public(*network).map_err(|e| e.to_string())?,
             };
+            c.timeout_secs = timeout_for(&c.url);
             c.socks_proxy_url = if use_tor { crate::tor_proxy::tor_proxy() } else { None };
             c
         }
@@ -168,14 +187,24 @@ fn server_for(network: &Network) -> Result<RpcConfig, String> {
 
 /// Applies the current node selection to a wallet. If the selection cannot be
 /// built, the wallet gets a dead route instead of an older one.
-fn apply_selection(svc: &mut WalletService) {
-    let cfg = match server_for(&svc.network()) {
-        Ok(cfg) => cfg,
-        Err(_) => dead_config(),
-    };
-    if svc.wallet.set_rpc_config(cfg).is_err() {
-        let _ = svc.wallet.set_rpc_config(dead_config());
+fn apply_selection(svc: &mut WalletService) -> Result<(), String> {
+    let cfg = server_for(&svc.network())?;
+    svc.wallet
+        .set_rpc_config(cfg)
+        .map_err(|e| format!("set_rpc_config: {e}"))
+}
+
+/// Points the wallet at the current Tor route. Fails with the real reason if
+/// Tor is not connected, so a stale or dead route is never used.
+fn ensure_route(svc: &mut WalletService) -> Result<(), String> {
+    let sel = NODE_SELECTION.lock().unwrap().clone();
+    if sel.use_tor {
+        crate::tor_embedded_abi::require_connected()?;
     }
+    let cfg = build_rpc(sel.url.as_ref(), sel.use_tor, &svc.network())?;
+    svc.wallet
+        .set_rpc_config(cfg)
+        .map_err(|e| format!("set_rpc_config: {e}"))
 }
 
 /// Takes the wallet out of the static for a long operation.
@@ -188,9 +217,12 @@ fn take_wallet() -> Option<WalletService> {
 }
 
 /// Puts a wallet taken for a long operation back, with the node selection the
-/// user has chosen since it was taken.
+/// user has chosen since it was taken. Falls back to a dead route on failure,
+/// since it cannot return an error to the caller.
 fn put_back(mut svc: WalletService) {
-    apply_selection(&mut svc);
+    if apply_selection(&mut svc).is_err() {
+        let _ = svc.wallet.set_rpc_config(dead_config());
+    }
     *WALLET.lock().unwrap() = Some(svc);
     WALLET_OUT.store(false, Ordering::SeqCst);
 }
@@ -200,6 +232,16 @@ fn put_back(mut svc: WalletService) {
 /// On refusal nothing changes.
 pub fn set_node(url: Option<String>, use_tor: bool) -> Result<String, String> {
     if WALLET_OUT.load(Ordering::SeqCst) {
+        // Re-applying the selection already in force (for example on window resume)
+        // is not a change, so it is accepted. The selection is applied when the
+        // current operation finishes.
+        let same = {
+            let cur = NODE_SELECTION.lock().unwrap();
+            cur.url == url && cur.use_tor == use_tor
+        };
+        if same {
+            return Ok("node set".to_string());
+        }
         return Err(
             "the wallet is busy with a sync or send. Try again when it finishes.".into(),
         );
@@ -231,37 +273,43 @@ pub fn set_node(url: Option<String>, use_tor: bool) -> Result<String, String> {
 }
 
 pub fn init_tor(arti_bin: String) -> Result<String, String> {
-    #[cfg(target_os = "android")]
-    {
-        let _ = arti_bin;
-        crate::tor_embedded_abi::init()?;
-        return Ok("started".to_string());
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        crate::tor::init_tor(arti_bin)?;
-        Ok("started".to_string())
-    }
+    // The parameter remains in the FFI signature (generated bindings, and the
+    // Dart seam keeps passing the old arti path) but the embedded client never
+    // spawns a binary. Kept for interface stability; ignored.
+    let _ = arti_bin;
+    crate::tor_embedded_abi::init()?;
+    Ok("started".to_string())
 }
 
 pub fn tor_phase() -> String {
-    #[cfg(target_os = "android")]
-    { return crate::tor_embedded_abi::phase(); }
-    #[cfg(not(target_os = "android"))]
-    { crate::tor::tor_phase() }
+    crate::tor_embedded_abi::phase()
 }
 
 pub fn stop_tor() -> String {
-    #[cfg(target_os = "android")]
-    { crate::tor_embedded_abi::stop(); }
-    #[cfg(not(target_os = "android"))]
-    { crate::tor::stop_tor(); }
+    crate::tor_embedded_abi::stop();
     "stopped".to_string()
 }
 
 pub fn wallet_close() -> String {
+    // Refuse while a long operation holds the wallet OUT of the static: a
+    // close now would be undone when put_back() resurrects the wallet.
+    if SYNCING.load(Ordering::SeqCst) || WALLET_OUT.load(Ordering::SeqCst) {
+        return "busy".to_string();
+    }
     *WALLET.lock().unwrap() = None;
     "closed".to_string()
+}
+
+/// The network of the open wallet, for filtering the node directory in
+/// Settings. Local only: no node call, and the wallet is only borrowed.
+pub fn wallet_network() -> Result<String, String> {
+    let guard = WALLET.lock().unwrap();
+    let svc = guard.as_ref().ok_or("no wallet open")?;
+    Ok(match svc.network() {
+        Network::Mainnet => "mainnet".to_string(),
+        Network::Testnet => "testnet".to_string(),
+        Network::Regtest => "regtest".to_string(),
+    })
 }
 
 #[flutter_rust_bridge::frb(init)]
@@ -270,6 +318,11 @@ pub fn init_app() {
 }
 
 pub async fn wallet_create(path: String, passphrase: String, network: String) -> Result<String, String> {
+    // Refuse while another wallet is mid-operation: inserting a new wallet
+    // now means put_back() would clobber it with the old one on return.
+    if SYNCING.load(Ordering::SeqCst) || WALLET_OUT.load(Ordering::SeqCst) {
+        return Err("the wallet is busy with a sync or send. Try again when it finishes.".into());
+    }
     *WALLET.lock().unwrap() = None;
     let net = parse_network(&network)?;
     let rpc = server_for(&net)?;
@@ -282,6 +335,10 @@ pub async fn wallet_create(path: String, passphrase: String, network: String) ->
 }
 
 pub async fn wallet_restore(path: String, passphrase: String, words: String, network: String, birthday: Option<u32>) -> Result<String, String> {
+    // Refuse while another wallet is mid-operation (same guard as create).
+    if SYNCING.load(Ordering::SeqCst) || WALLET_OUT.load(Ordering::SeqCst) {
+        return Err("the wallet is busy with a sync or send. Try again when it finishes.".into());
+    }
     *WALLET.lock().unwrap() = None;
     let net = parse_network(&network)?;
     let rpc = server_for(&net)?;
@@ -293,13 +350,22 @@ pub async fn wallet_restore(path: String, passphrase: String, words: String, net
 }
 
 pub async fn wallet_open(path: String, passphrase: String) -> Result<String, String> {
+    // Refuse while another wallet is mid-operation: opening B while A syncs
+    // would let A's put_back() clobber B with A's keys — the wrong wallet
+    // served under the new wallet's name. Refusal is fail-closed and retriable.
+    if SYNCING.load(Ordering::SeqCst) || WALLET_OUT.load(Ordering::SeqCst) {
+        return Err("the wallet is busy with a sync or send. Try again when it finishes.".into());
+    }
     *WALLET.lock().unwrap() = None;
     let path_p = std::path::PathBuf::from(path);
     let mut svc = tokio::task::spawn_blocking(move || WalletService::open(&path_p, &passphrase))
         .await.map_err(|e| format!("join error: {e}"))?.map_err(|e| e.to_string())?;
     // Apply the current selection BEFORE the wallet becomes visible, so no call
-    // can run on the route saved in the wallet file.
-    apply_selection(&mut svc);
+    // can run on the route saved in the wallet file. Configuration errors are
+    // surfaced: the user sees why the wallet cannot be used online. Tor does
+    // NOT need to be connected here - offline features (balance, history)
+    // still work, and the killswitch blocks network operations until it is.
+    apply_selection(&mut svc)?;
     *WALLET.lock().unwrap() = Some(svc);
     Ok("opened".to_string())
 }
@@ -328,29 +394,69 @@ pub async fn wallet_receive_address() -> Result<String, String> {
     Ok(a.address)
 }
 
-/// Exports the unified address + VIEWING key only (uivk). Upstream zecnero-wallet
-/// exposes no spend-key export (only export_viewing_keys at wallet.rs:588), so
-/// spend authority cannot leave the wallet through this API. Passphrase is
-/// re-confirmed against the wallet KDF on the Rust side; wrong passphrase fails
-/// closed. Present as high-consequence in the UI.
-pub async fn wallet_export_bundle(passphrase: String) -> Result<ExportBundle, String> {
+/// The wallet's transparent (P2PKH) receive address: what a mining pool pays
+/// its block rewards to. Derived from the wallet key, no node call, and the
+/// address does not change until it has been used. This is NOT a payment
+/// address - Zecnero payments are shielded; transparent addresses only
+/// receive mined coins (see Wallet::receive_address, API v3).
+pub async fn wallet_mining_address() -> Result<String, String> {
     if SYNCING.load(Ordering::SeqCst) {
         return Err("wallet is syncing - wait for it to finish".into());
     }
     let mut guard = WALLET.lock().unwrap();
     let svc = guard.as_mut().ok_or("no wallet open")?;
-    let addr = svc
-        .unified_address()
-        .map_err(|e| e.to_string())?
-        .address;
-    let keys = svc
+    let a = svc
         .wallet
-        .export_viewing_keys(&passphrase)
+        .receive_address()
         .map_err(|e| e.to_string())?;
-    Ok(ExportBundle {
-        unified_address: addr,
-        viewing_key: keys.uivk,
+    Ok(a.address)
+}
+
+/// Exports the unified address + VIEWING key only (uivk). Upstream zecnero-wallet
+/// exposes no spend-key export (only export_viewing_keys at wallet.rs:588), so
+/// spend authority cannot leave the wallet through this API. Passphrase is
+/// re-confirmed against the wallet KDF on the Rust side; wrong passphrase fails
+/// closed. Present as high-consequence in the UI.
+///
+/// KDF note: export_viewing_keys re-runs the wallet KDF (Argon2id — slow by
+/// design), so it runs on spawn_blocking like wallet_open: an inline call would
+/// stall the shared async executor that serves every other FFI call.
+pub async fn wallet_export_bundle(passphrase: String) -> Result<ExportBundle, String> {
+    if SYNCING.load(Ordering::SeqCst) {
+        return Err("wallet is syncing - wait for it to finish".into());
+    }
+    let svc = match take_wallet() {
+        Some(s) => s,
+        None => return Err("no wallet open".into()),
+    };
+    let joined = tokio::task::spawn_blocking(move || {
+        let res = (|| -> Result<ExportBundle, String> {
+            let addr = svc
+                .unified_address()
+                .map_err(|e| e.to_string())?
+                .address;
+            let keys = svc
+                .wallet
+                .export_viewing_keys(&passphrase)
+                .map_err(|e| e.to_string())?;
+            Ok(ExportBundle {
+                unified_address: addr,
+                viewing_key: keys.uivk,
+            })
+        })();
+        (res, svc)
     })
+    .await;
+    match joined {
+        Ok((res, svc_back)) => {
+            put_back(svc_back);
+            res
+        }
+        Err(e) => {
+            WALLET_OUT.store(false, Ordering::SeqCst);
+            Err(format!("export thread failed: {e}"))
+        }
+    }
 }
 
 /// Transaction history from local wallet state (no network call).
@@ -386,6 +492,8 @@ pub async fn wallet_history(limit: u32) -> Result<Vec<TxHistoryEntry>, String> {
 }
 
 /// Fee + input preview for the confirm dialog, WITHOUT broadcasting.
+/// Does not hold the wallet mutex during the preview computation, the same
+/// way wallet_send does, so a slow preview cannot block other calls.
 pub async fn wallet_preview_send(
     to: String,
     amount_zmr: String,
@@ -395,18 +503,33 @@ pub async fn wallet_preview_send(
         return Err("wallet is syncing - wait for it to finish".into());
     }
     let amount = parse_zmr(&amount_zmr).map_err(|e| e.to_string())?;
-    let mut guard = WALLET.lock().unwrap();
-    let svc = guard.as_mut().ok_or("no wallet open")?;
-    let p = svc
-        .preview_send_shielded(&to, amount, memo.as_deref())
-        .map_err(|e| e.to_string())?;
-    Ok(SendFeePreview {
-        to: p.to,
-        amount_zmr: format_zmr(p.amount),
-        fee_zmr: format_zmr(p.fee),
-        inputs: p.inputs,
-        is_sweep: p.is_sweep,
+    let mut svc = take_wallet().ok_or("no wallet open")?;
+    if let Err(e) = ensure_route(&mut svc) {
+        put_back(svc);
+        return Err(e);
+    }
+    let joined = tokio::task::spawn_blocking(move || {
+        let res = svc.preview_send_shielded(&to, amount, memo.as_deref());
+        (res, svc)
     })
+    .await;
+    match joined {
+        Ok((res, svc_back)) => {
+            put_back(svc_back);
+            let p = res.map_err(|e| crate::tor_proxy::redact(&e.to_string()))?;
+            Ok(SendFeePreview {
+                to: p.to,
+                amount_zmr: format_zmr(p.amount),
+                fee_zmr: format_zmr(p.fee),
+                inputs: p.inputs,
+                is_sweep: p.is_sweep,
+            })
+        }
+        Err(e) => {
+            WALLET_OUT.store(false, Ordering::SeqCst);
+            Err(format!("preview thread failed: {e}"))
+        }
+    }
 }
 
 /// Current spendable balance as a ZMR string, for the Send Max button.
@@ -416,8 +539,8 @@ pub async fn wallet_spendable() -> Result<String, String> {
     }
     let mut guard = WALLET.lock().unwrap();
     let svc = guard.as_mut().ok_or("no wallet open")?;
-    let b = svc.balance().map_err(|e| e.to_string())?;
-    Ok(format_zmr(b.spendable))
+    let b = svc.wallet.local_balance();
+    Ok(format_zmr(b.orchard_spendable + b.shielded_spendable))
 }
 
 /// Scan progress. During a sync this reads the cached live atomics.
@@ -471,6 +594,31 @@ pub async fn wallet_rescan(birthday: Option<u32>) -> Result<String, String> {
     Ok(format!("scan reset to {b}"))
 }
 
+/// The Home screen figures from a library balance. Spendable is what a send can use now
+/// (Orchard, plus Sapling before NU2 on the Testnet). Pending is unconfirmed change from our
+/// own sends. Maturing and shieldable are mined coins.
+fn balance_view(b: &zecnero_core::Balance) -> WalletBalance {
+    WalletBalance {
+        spendable_zmr: format_zmr(b.orchard_spendable + b.shielded_spendable),
+        pending_zmr: format_zmr(b.pending_incoming + b.shielded_pending + b.orchard_pending),
+        maturing_zmr: format_zmr(b.immature),
+        shieldable_zmr: format_zmr(b.coinbase_shield_only + b.spendable),
+        sapling_frozen_zmr: format_zmr(b.sapling_frozen),
+        tip_height: b.tip_height,
+    }
+}
+
+/// The balance from the last sync, without touching the node. While a sync or send holds
+/// the wallet, it reports that instead.
+pub fn wallet_local_balance() -> Result<WalletBalance, String> {
+    if SYNCING.load(Ordering::SeqCst) {
+        return Err("wallet is syncing - wait for it to finish".into());
+    }
+    let guard = WALLET.lock().unwrap();
+    let svc = guard.as_ref().ok_or("no wallet open")?;
+    Ok(balance_view(&svc.wallet.local_balance()))
+}
+
 /// True while a sync is running - lets the UI distinguish "busy" from "closed".
 pub fn wallet_is_syncing() -> bool {
     SYNCING.load(Ordering::SeqCst)
@@ -494,6 +642,12 @@ pub async fn wallet_sync_and_balance() -> Result<WalletBalance, String> {
             return Err("no wallet open".into());
         }
     };
+    if let Err(e) = ensure_route(&mut svc) {
+        put_back(svc);
+        SYNCING.store(false, Ordering::SeqCst);
+        *LIVE_PROGRESS.lock().unwrap() = None;
+        return Err(e);
+    }
     let joined = tokio::task::spawn_blocking(move || {
         let res = svc.wallet.sync().and_then(|_| svc.wallet.balance());
         (res, svc)
@@ -505,15 +659,8 @@ pub async fn wallet_sync_and_balance() -> Result<WalletBalance, String> {
             put_back(svc_back);
             SYNCING.store(false, Ordering::SeqCst);
             *LIVE_PROGRESS.lock().unwrap() = None;
-            let bal = res.map_err(|e| e.to_string())?;
-            Ok(WalletBalance {
-                spendable_zmr: format_zmr(bal.spendable),
-                orchard_zmr: format_zmr(bal.orchard_spendable),
-                total_zmr: format_zmr(bal.total),
-                coinbase_shield_only_zmr: format_zmr(bal.coinbase_shield_only),
-                immature_zmr: format_zmr(bal.immature),
-                tip_height: bal.tip_height,
-            })
+            let bal = res.map_err(|e| crate::tor_proxy::redact(&e.to_string()))?;
+            Ok(balance_view(&bal))
         }
         Err(e) => {
             WALLET_OUT.store(false, Ordering::SeqCst);
@@ -530,6 +677,10 @@ pub async fn wallet_send(to: String, amount_zmr: String, memo: Option<String>) -
     }
     let amount = parse_zmr(&amount_zmr).map_err(|e| e.to_string())?;
     let mut svc = take_wallet().ok_or("no wallet open")?;
+    if let Err(e) = ensure_route(&mut svc) {
+        put_back(svc);
+        return Err(e);
+    }
     let joined = tokio::task::spawn_blocking(move || {
         let res = svc
             .wallet
@@ -542,7 +693,7 @@ pub async fn wallet_send(to: String, amount_zmr: String, memo: Option<String>) -
     match joined {
         Ok((res, svc_back)) => {
             put_back(svc_back);
-            res.map_err(|e| e.to_string())
+            res.map_err(|e| crate::tor_proxy::redact(&e.to_string()))
         }
         Err(e) => {
             WALLET_OUT.store(false, Ordering::SeqCst);
@@ -556,6 +707,10 @@ pub async fn wallet_shield() -> Result<String, String> {
         return Err("wallet is syncing - wait for it to finish".into());
     }
     let mut svc = take_wallet().ok_or("no wallet open")?;
+    if let Err(e) = ensure_route(&mut svc) {
+        put_back(svc);
+        return Err(e);
+    }
     let joined = tokio::task::spawn_blocking(move || {
         let res = svc.shield().map(|sent| sent.txid);
         (res, svc)
@@ -564,7 +719,7 @@ pub async fn wallet_shield() -> Result<String, String> {
     match joined {
         Ok((res, svc_back)) => {
             put_back(svc_back);
-            res.map_err(|e| e.to_string())
+            res.map_err(|e| crate::tor_proxy::redact(&e.to_string()))
         }
         Err(e) => {
             WALLET_OUT.store(false, Ordering::SeqCst);
@@ -577,19 +732,13 @@ pub fn format_zmr_string(zatoshis: u64) -> String {
     zecnero_core::format_zmr(zatoshis)
 }
 
-/// Hand the embedded Tor the app-private data directory. Android calls this
-/// with path_provider's application support directory before the first start,
-/// because the embedded client stores its state path once per process.
-/// Desktop ignores it: the external arti binary manages its own directories.
+/// Hand the embedded Tor the app-private data directory. Must run before the
+/// first start: the embedded client stores its state path once per process.
+/// Every platform uses the embedded client now, so every platform stages a
+/// directory (path_provider's application support directory on Android; the
+/// wallet's app-data directory on desktop).
 pub fn tor_set_datadir(path: String) -> Result<String, String> {
-    #[cfg(target_os = "android")]
-    {
-        crate::tor_embedded_abi::set_datadir(&path);
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = path;
-    }
+    crate::tor_embedded_abi::set_datadir(&path)?;
     Ok("datadir staged".to_string())
 }
 
@@ -611,21 +760,46 @@ fn network_name(n: &Network) -> &'static str {
 /// Export an encrypted seed backup. Needs the wallet passphrase, because the
 /// seed is revealed only after it verifies, and a separate backup passphrase.
 /// Returns the envelope JSON; Dart writes it to a file.
-pub fn wallet_export_backup(wallet_passphrase: String, backup_passphrase: String) -> Result<String, String> {
-    let guard = WALLET.lock().unwrap();
-    let svc = guard.as_ref().ok_or("no wallet open")?;
-    let seed = svc.wallet.reveal_seed(&wallet_passphrase).map_err(|e| e.to_string())?;
-    let created_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let payload = zecnero_core::backup::BackupPayload {
-        seed_phrase: seed.phrase().to_string(),
-        network: network_name(&svc.network()).to_string(),
-        birthday: svc.wallet.sync_state().birthday,
-        created_at,
+///
+/// KDF note: reveal_seed re-runs the wallet KDF (Argon2id — slow by design) and
+/// the backup seal derives its own key too, so both run on spawn_blocking like
+/// wallet_open: an inline call would stall the shared async executor.
+pub async fn wallet_export_backup(wallet_passphrase: String, backup_passphrase: String) -> Result<String, String> {
+    if SYNCING.load(Ordering::SeqCst) {
+        return Err("wallet is syncing - wait for it to finish".into());
+    }
+    let svc = match take_wallet() {
+        Some(s) => s,
+        None => return Err("no wallet open".into()),
     };
-    zecnero_core::backup::seal(&payload, &backup_passphrase)
+    let joined = tokio::task::spawn_blocking(move || {
+        let res = (|| -> Result<String, String> {
+            let seed = svc.wallet.reveal_seed(&wallet_passphrase).map_err(|e| e.to_string())?;
+            let created_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let payload = zecnero_core::backup::BackupPayload {
+                seed_phrase: seed.phrase().to_string(),
+                network: network_name(&svc.network()).to_string(),
+                birthday: svc.wallet.sync_state().birthday,
+                created_at,
+            };
+            zecnero_core::backup::seal(&payload, &backup_passphrase)
+        })();
+        (res, svc)
+    })
+    .await;
+    match joined {
+        Ok((res, svc_back)) => {
+            put_back(svc_back);
+            res
+        }
+        Err(e) => {
+            WALLET_OUT.store(false, Ordering::SeqCst);
+            Err(format!("backup thread failed: {e}"))
+        }
+    }
 }
 
 /// Decrypt a backup and return what the existing restore flow needs.
@@ -642,8 +816,30 @@ pub fn wallet_parse_backup(backup_json: String, backup_passphrase: String) -> Re
 /// a send on desktop. Reuses the reveal gate: the seed is returned only when the
 /// passphrase verifies, and it is dropped (zeroized) at once. Fails closed: any
 /// error reads as not confirmed.
-pub fn wallet_verify_passphrase(passphrase: String) -> Result<bool, String> {
-    let guard = WALLET.lock().unwrap();
-    let svc = guard.as_ref().ok_or("no wallet open")?;
-    Ok(svc.wallet.reveal_seed(&passphrase).is_ok())
+///
+/// KDF note: reveal_seed re-runs the wallet KDF (Argon2id — slow by design), so
+/// it runs on spawn_blocking like wallet_open: an inline call would stall the
+/// shared async executor that serves every other FFI call.
+pub async fn wallet_verify_passphrase(passphrase: String) -> Result<bool, String> {
+    // Take the wallet out for the blocking KDF (same pattern as preview/send):
+    // the mutex is never held across the await, so other FFI calls keep serving.
+    let svc = match take_wallet() {
+        Some(s) => s,
+        None => return Err("no wallet open".into()),
+    };
+    let joined = tokio::task::spawn_blocking(move || {
+        let ok = svc.wallet.reveal_seed(&passphrase).is_ok();
+        (ok, svc)
+    })
+    .await;
+    match joined {
+        Ok((ok, svc_back)) => {
+            put_back(svc_back);
+            Ok(ok)
+        }
+        Err(e) => {
+            WALLET_OUT.store(false, Ordering::SeqCst);
+            Err(format!("verify thread failed: {e}"))
+        }
+    }
 }

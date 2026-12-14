@@ -4,7 +4,6 @@ resolver = "2"
 [package]
 name = "tor-embedded"
 version = "0.1.0"
-license = "MIT"
 edition = "2021"
 
 [lib]
@@ -19,6 +18,9 @@ arti-client = { version = "=0.48.0", default-features = false, features = ["toki
 tor-rtcompat = { version = "=0.48.0", default-features = false, features = ["tokio", "rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 dirs = "5"
+# Per-session SOCKS5 credentials (M2): OsRng for the password, Alphanumeric for
+# the username. rand 0.8, matching the rest of the workspace.
+rand = "0.8"
 futures-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 

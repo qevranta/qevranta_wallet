@@ -1,7 +1,16 @@
+import java.util.Properties
+import java.io.FileInputStream
+
 plugins {
     id("com.android.application")
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+// Release signing: read from git-ignored android/key.properties.
+// Fail closed: a release build REFUSES to sign if the file or keystore
+// is missing — never silently falls back to the debug key.
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
 
 android {
     namespace = "net.qevranta.wallet"
@@ -20,8 +29,8 @@ android {
         // Do NOT change after first release.
         applicationId = "net.qevranta.wallet"
         minSdk = flutter.minSdkVersion
-        // arm64 only: the tor-embedded staticlib is cross-compiled for
-        // aarch64, and cargokit otherwise demands an archive per ABI.
+        // arm64 devices and x86_64 emulators: the tor-embedded staticlib is
+        // cross-compiled for aarch64; x86_64 is kept for emulator testing.
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
@@ -32,8 +41,35 @@ android {
 
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            signingConfig = signingConfigs.getByName("debug")
+            if (keystorePropertiesFile.exists()) {
+                keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+                val storeFilePath = keystoreProperties["storeFile"] as String?
+                if (storeFilePath.isNullOrBlank()) {
+                    throw GradleException(
+                        "key.properties exists but 'storeFile' is empty. " +
+                        "Release builds must be signed with the Qevranta release key."
+                    )
+                }
+                val storeFileForBuild = rootProject.file(storeFilePath)
+                if (!storeFileForBuild.exists()) {
+                    throw GradleException(
+                        "Release keystore not found at '${storeFileForBuild.absolutePath}'. " +
+                        "Release builds must be signed with the Qevranta release key."
+                    )
+                }
+                signingConfig = signingConfigs.create("release") {
+                    storeFile = storeFileForBuild
+                    storePassword = keystoreProperties["storePassword"] as String?
+                    keyAlias = keystoreProperties["keyAlias"] as String?
+                    keyPassword = keystoreProperties["keyPassword"] as String?
+                }
+            } else {
+                throw GradleException(
+                    "key.properties not found at '${keystorePropertiesFile.absolutePath}'. " +
+                    "Release builds are not signed with the debug key. " +
+                    "See flutter.dev/to/reference-keystore to create one (keep it out of git)."
+                )
+            }
         }
     }
 }

@@ -20,6 +20,10 @@ class _SendScreenState extends State<SendScreen> {
   String _result = '';
   bool _busy = false;
 
+  /// Set from the moment Send is pressed until the whole flow ends. A second
+  /// press cannot open a second confirmation or start a second broadcast.
+  bool _flowActive = false;
+
   @override
   void dispose() {
     _to.dispose();
@@ -29,8 +33,8 @@ class _SendScreenState extends State<SendScreen> {
   }
 
   /// Checks that need no network. Zecnero's consensus refuses transparent and
-  /// Sapling payments, so those addresses can never be paid. Whether a unified
-  /// address belongs to this network is checked by the wallet on preview.
+  /// Sapling payments on mainnet, so those addresses can never be paid. Whether a
+  /// unified address belongs to this network is checked by the wallet on preview.
   String? _refusedReason(String to) {
     final a = to.trim();
     if (a.isEmpty) return 'Enter a recipient address.';
@@ -81,7 +85,18 @@ class _SendScreenState extends State<SendScreen> {
     );
   }
 
+  /// The Send button. A press is ignored while a send is already in progress.
   Future<void> _confirmSend() async {
+    if (_flowActive || _busy) return;
+    setState(() => _flowActive = true);
+    try {
+      await _runConfirmFlow();
+    } finally {
+      if (mounted) setState(() => _flowActive = false);
+    }
+  }
+
+  Future<void> _runConfirmFlow() async {
     final to = _to.text.trim();
     final amount = _amount.text.trim();
     final memo = _memo.text.trim();
@@ -148,7 +163,7 @@ class _SendScreenState extends State<SendScreen> {
               ],
               const SizedBox(height: 12),
               const Text(
-                'Shielded funds are broadcast permanently after this point.',
+                'This payment is shielded. Once it is broadcast it cannot be cancelled or reversed.',
                 style: TextStyle(color: Colors.white70, fontSize: 12),
               ),
             ],
@@ -252,7 +267,10 @@ class _SendScreenState extends State<SendScreen> {
           if (_busy)
             const Center(child: CircularProgressIndicator())
           else
-            FilledButton(onPressed: _confirmSend, child: const Text('Send')),
+            FilledButton(
+              onPressed: _flowActive ? null : _confirmSend,
+              child: const Text('Send'),
+            ),
           const SizedBox(height: 20),
           Container(
             padding: const EdgeInsets.all(16),

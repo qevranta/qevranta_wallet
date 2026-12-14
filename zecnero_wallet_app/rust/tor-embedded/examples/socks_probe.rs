@@ -127,6 +127,43 @@ fn main() {
     println!("after stop: {}", phase());
 }
 
+/// RFC 1929 username/password sub-negotiation. The listener refuses no-auth,
+/// so the probe must offer 0x02 and send the session pair.
+fn socks_userpass(s: &mut TcpStream, user: &str, pass: &str) -> Result<(), String> {
+    s.write_all(&[0x05, 0x01, 0x02]).map_err(|e| e.to_string())?;
+    let mut sel = [0u8; 2];
+    s.read_exact(&mut sel).map_err(|e| e.to_string())?;
+    if sel != [0x05, 0x02] {
+        return Err(format!("bad greeting reply {sel:?}"));
+    }
+    let mut auth = vec![0x01, user.len() as u8];
+    auth.extend_from_slice(user.as_bytes());
+    auth.push(pass.len() as u8);
+    auth.extend_from_slice(pass.as_bytes());
+    s.write_all(&auth).map_err(|e| e.to_string())?;
+    let mut ack = [0u8; 2];
+    s.read_exact(&mut ack).map_err(|e| e.to_string())?;
+    if ack != [0x01, 0x00] {
+        return Err(format!("socks auth rejected {ack:?}"));
+    }
+    Ok(())
+}
+
+/// The session credentials, read over the ABI after the listener is bound.
+fn session_creds() -> (String, String) {
+    fn take(p: *const std::ffi::c_char) -> String {
+        unsafe { std::ffi::CStr::from_ptr(p) }
+            .to_string_lossy()
+            .into_owned()
+    }
+    unsafe {
+        (
+            take(tor_embedded::tor_embedded_socks_user()),
+            take(tor_embedded::tor_embedded_socks_pass()),
+        )
+    }
+}
+
 fn run_socks(
     host: &str,
     port: u16,
@@ -137,12 +174,8 @@ fn run_socks(
     s.set_read_timeout(Some(Duration::from_secs(120))).ok();
     s.set_write_timeout(Some(Duration::from_secs(120))).ok();
 
-    s.write_all(&[0x05, 0x01, 0x00]).map_err(|e| e.to_string())?;
-    let mut g = [0u8; 2];
-    s.read_exact(&mut g).map_err(|e| e.to_string())?;
-    if g != [0x05, 0x00] {
-        return Err(format!("bad greeting reply {g:?}"));
-    }
+    let (user, pass) = session_creds();
+    socks_userpass(&mut s, &user, &pass)?;
 
     let hb = host.as_bytes();
     if hb.len() > 255 {

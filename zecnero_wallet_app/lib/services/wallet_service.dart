@@ -1,8 +1,5 @@
 import 'dart:async';
-import 'dart:io';
 
-import 'package:flutter/foundation.dart' show kDebugMode;
-import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../src/rust/api/simple.dart';
@@ -40,32 +37,11 @@ class WalletService {
 
   // ---- Tor / node routing ----
 
-  /// Path to the arti binary. Resolution order:
-  ///   1. bundled next to the running app executable (release layout)
-  ///   2. `ZECNERO_ARTI_BIN` override, debug builds only
-  ///   3. `arti`, which startTor then refuses on desktop
-  static String get defaultArtiBin {
-    final exeDir = p.dirname(Platform.resolvedExecutable);
-    final bundled = p.join(exeDir, Platform.isWindows ? 'arti.exe' : 'arti');
-    if (File(bundled).existsSync()) return bundled;
-    if (kDebugMode) {
-      final env = Platform.environment['ZECNERO_ARTI_BIN'];
-      if (env != null && env.isNotEmpty && File(env).existsSync()) return env;
-    }
-    return 'arti';
-  }
-
-  /// Desktop: refuses to start when the binary is missing, so the message names
-  /// the real cause instead of a generic spawn failure.
-  static Future<String> startTor({String? artiBin}) async {
-    final bin = artiBin ?? defaultArtiBin;
-    if (!Platform.isAndroid && !File(bin).existsSync()) {
-      throw StateError(
-          'the Tor client (${p.basename(bin)}) is missing from the app folder. '
-          'Reinstall the wallet.');
-    }
-    return initTor(artiBin: bin);
-  }
+  /// Starts the embedded Tor client. The old arti-bin parameter is kept in
+  /// the FFI signature for interface stability; the embedded client never
+  /// spawns a binary, so the Rust side ignores it.
+  static Future<String> startTor({String? artiBin}) =>
+      initTor(artiBin: artiBin ?? '');
 
   static Future<String> torStatus() => torPhase();
 
@@ -96,12 +72,7 @@ class WalletService {
   /// Boot-time variant. Records a failure so the killswitch blocks.
   static Future<void> _configure({String? url, required bool useTor}) async {
     final err = await _applyRust(url: url, useTor: useTor);
-    if (err != null && (err.contains('busy') || err.contains('syncing'))) {
-      // Wallet is busy syncing or sending; this is a transient state, not a network failure.
-      _configError = null;
-    } else {
-      _configError = err == null ? null : 'node setup failed: $err';
-    }
+    _configError = err == null ? null : 'node setup failed: $err';
   }
 
   // ---- Tor state, for the UI and the killswitch ----
@@ -179,10 +150,12 @@ class WalletService {
 
   // ---- Tor boot orchestration ----
 
-  /// Android only: hand the embedded Tor the app-private support directory.
-  /// Must run before the first start: the Rust side stores it once.
+  /// Stages the app-private data directory for the embedded Tor. Must run
+  /// before the first start: the Rust side stores it once. Every platform
+  /// uses the embedded client now, so every platform stages a directory
+  /// (path_provider's application support directory on Android; the same
+  /// helper returns an equivalent app-data directory on desktop).
   static Future<void> stageDatadir() async {
-    if (!Platform.isAndroid) return;
     final dir = await getApplicationSupportDirectory();
     await torSetDatadir(path: dir.path);
   }
@@ -302,8 +275,9 @@ class WalletService {
   /// Wait for the client to reach connected, then re-apply the node config.
   ///
   /// Waits as long as the Rust bootstrap runs, and stops early on a terminal
-  /// state. Re-applies only on Android: desktop always uses the fixed 9052 port,
-  /// so its configuration is already correct. Never throws.
+  /// state. Re-applies on every platform: the embedded client hands out an
+  /// ephemeral SOCKS port (plus per-session credentials) that only exists
+  /// after connected, so the config must be rebuilt then. Never throws.
   static Future<String> reapplyWhenConnected({
     Duration timeout = const Duration(minutes: 5),
   }) async {
@@ -320,7 +294,7 @@ class WalletService {
       s = await _torStatusSafe();
     }
 
-    if (s == 'connected' && Platform.isAndroid) {
+    if (s == 'connected') {
       await _configure(url: cfg.url, useTor: true);
     }
     return s;
@@ -368,10 +342,19 @@ class WalletService {
   /// to its locked state.
   static Future<String> close() => walletClose();
 
+  /// The network of the open wallet ('mainnet' | 'testnet'). Local, no network
+  /// call, so Settings can filter the node directory without touching the node.
+  static Future<String> network() => walletNetwork();
+
   static Future<String> unifiedAddress() => walletUnifiedAddress();
 
   /// A fresh unified receive address (per payment). Local, no network.
   static Future<String> receiveAddress() => walletReceiveAddress();
+
+  /// The transparent P2PKH receive address mining pools pay block rewards
+  /// to. Mined coins only - never for payments between people. Local, no
+  /// network, does not need the Tor route.
+  static Future<String> miningAddress() => walletMiningAddress();
 
   /// Sync and balance. Needs the network, so the killswitch applies.
   static Future<WalletBalance> syncAndBalance() async {
@@ -399,7 +382,12 @@ class WalletService {
       walletPreviewSend(to: to, amountZmr: amountZmr, memo: memo);
 
   /// Current spendable balance as a ZMR string (for Send Max). Local.
-  static Future<String> spendable() => walletSpendable();
+  /// Spendable amount for Send Max: the same figure as the Home screen headline.
+  /// Reads the last-synced local figures, so it never touches the node.
+  static Future<String> spendable() async => (await localBalance()).spendableZmr;
+
+  /// The Home screen balance from the last sync. Local only, no network.
+  static Future<WalletBalance> localBalance() => walletLocalBalance();
 
   /// Full key/address dump, gated by re-entering the wallet passphrase.
   /// Returns the bundle only if the passphrase confirms against the wallet's
