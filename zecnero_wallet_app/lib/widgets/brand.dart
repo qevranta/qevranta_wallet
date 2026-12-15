@@ -1,5 +1,27 @@
 import 'package:material_ui/material_ui.dart';
 
+/// The Qevranta logo banner. Shown on the wallet picker / welcome screen.
+///
+/// The source artwork is a full lockup on an opaque dark-navy field, so it is
+/// presented as an inset rounded card rather than floating text: the field
+/// reads as a deliberate banner against the scaffold background.
+class QevrantaBanner extends StatelessWidget {
+  const QevrantaBanner({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: Image.asset(
+        'assets/brand/qevranta_logo.png',
+        fit: BoxFit.cover,
+        semanticLabel: 'Qevranta Wallet — privacy and security crypto wallet',
+        errorBuilder: (context, error, stackTrace) => const SizedBox.shrink(),
+      ),
+    );
+  }
+}
+
 /// The ZMR coin mark, as supplied in the Zecnero brand kit. Used only to
 /// identify the currency, next to the balance. Never as a bullet, a logo, or
 /// in a lockup (brand page, sections 06, 11 and 15).

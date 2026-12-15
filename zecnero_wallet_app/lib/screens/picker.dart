@@ -10,6 +10,7 @@ import '../services/security.dart';
 import '../services/wallet_service.dart';
 import '../services/wallet_store.dart';
 import '../src/rust/api/simple.dart' show BackupInfo;
+import '../widgets/brand.dart';
 import 'create.dart';
 import 'home.dart';
 
@@ -226,6 +227,8 @@ class _PickerScreenState extends State<PickerScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Qevranta Wallets')),
       body: ListView(padding: const EdgeInsets.all(20), children: [
+        const QevrantaBanner(),
+        const SizedBox(height: 20),
         if (_wallets.isEmpty)
           const Padding(
             padding: EdgeInsets.all(16),

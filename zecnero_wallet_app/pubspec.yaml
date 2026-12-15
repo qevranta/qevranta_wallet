@@ -1,7 +1,7 @@
 name: zecnero_wallet_app
 description: "Qevranta Wallet: a privacy-focused, Tor-routed shielded wallet for ZMR (Zecnero)."
 publish_to: 'none'
-version: 0.2.0+2
+version: 0.2.1+3
 
 environment:
   sdk: ^3.14.2
@@ -29,3 +29,4 @@ flutter:
   assets:
     - assets/brand/zmr_coin_64.png
     - assets/brand/zmr_coin_128.png
+    - assets/brand/qevranta_logo.png

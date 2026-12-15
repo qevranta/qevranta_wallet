@@ -48,3 +48,8 @@ app.*.map.json
 .widget_preview/
 
 windows/bin/
+
+# Future platforms (scaffolding present, builds not yet shipping)
+/macos/
+/ios/
+
