@@ -57,7 +57,7 @@ Qevranta Wallet is a non-custodial, Tor-routed wallet for shielded ZMR (Zecnero)
 
 - **Monero (XMR) support**
 - **More swap partners**
-- **PQ transparent addresses
+- **PQ transparent addresses**
 - **gRPC capability** (lightwalletd-style light client support)
 
 ## Report a vulnerability
