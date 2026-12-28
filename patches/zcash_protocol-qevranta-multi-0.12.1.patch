@@ -1,0 +1,369 @@
+diff --git a/src/consensus.rs b/src/consensus.rs
+index 9992b51..63c1100 100644
+--- a/src/consensus.rs
++++ b/src/consensus.rs
+@@ -95,6 +95,10 @@ pub fn default_tx_expiry_delta(consensus_branch_id: BranchId) -> u32 {
+         | BranchId::Nu6_3 => BLOSSOM_DEFAULT_TX_EXPIRY_DELTA,
+         BranchId::Nu7 => NU7_DEFAULT_TX_EXPIRY_DELTA,
+         BranchId::Nu8 => NU7_DEFAULT_TX_EXPIRY_DELTA,
++        // Qevranta: ZMR chains run 75-second spacing on every branch (no NU7).
++        BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => {
++            BLOSSOM_DEFAULT_TX_EXPIRY_DELTA
++        }
+         #[cfg(zcash_unstable = "nutachyon")]
+         BranchId::NuTachyon => NU7_DEFAULT_TX_EXPIRY_DELTA,
+     }
+@@ -288,12 +292,73 @@ pub(crate) mod private {
+     pub trait Sealed {}
+ }
+ 
++/// The values of the network constants for one network, as a plain struct.
++///
++/// Qevranta addition: upstream's `NetworkConstants` is sealed, so a downstream
++/// `Parameters` implementation cannot vary its address encodings or coin type.
++/// `Parameters::constant_values` returns these values; the blanket
++/// `NetworkConstants` impl forwards to it, so an implementation that overrides
++/// `constant_values` changes its constants everywhere they are read.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct NetworkConstantValues {
++    /// The SLIP-44 coin type.
++    pub coin_type: u32,
++    pub hrp_sapling_extended_spending_key: &'static str,
++    pub hrp_sapling_extended_full_viewing_key: &'static str,
++    pub hrp_sapling_payment_address: &'static str,
++    pub b58_sprout_address_prefix: [u8; 2],
++    pub b58_pubkey_address_prefix: [u8; 2],
++    pub b58_secret_key_prefix: [u8; 1],
++    pub b58_script_address_prefix: [u8; 2],
++    pub hrp_tex_address: &'static str,
++    pub hrp_unified_address: &'static str,
++    pub hrp_unified_fvk: &'static str,
++    pub hrp_unified_ivk: &'static str,
++}
++
++impl NetworkConstantValues {
++    /// The upstream constant values for a Zcash network type.
++    pub fn for_network_type(network_type: NetworkType) -> Self {
++        Self {
++            coin_type: network_type.coin_type(),
++            hrp_sapling_extended_spending_key: network_type.hrp_sapling_extended_spending_key(),
++            hrp_sapling_extended_full_viewing_key: network_type
++                .hrp_sapling_extended_full_viewing_key(),
++            hrp_sapling_payment_address: network_type.hrp_sapling_payment_address(),
++            b58_sprout_address_prefix: network_type.b58_sprout_address_prefix(),
++            b58_pubkey_address_prefix: network_type.b58_pubkey_address_prefix(),
++            b58_secret_key_prefix: network_type.b58_secret_key_prefix(),
++            b58_script_address_prefix: network_type.b58_script_address_prefix(),
++            hrp_tex_address: network_type.hrp_tex_address(),
++            hrp_unified_address: network_type.hrp_unified_address(),
++            hrp_unified_fvk: network_type.hrp_unified_fvk(),
++            hrp_unified_ivk: network_type.hrp_unified_ivk(),
++        }
++    }
++}
++
+ /// Constants associated with a given Zcash network.
+ pub trait NetworkConstants: private::Sealed + Clone {
+     /// The coin type for ZEC, as defined by [SLIP 44].
+     ///
+     /// [SLIP 44]: https://github.com/satoshilabs/slips/blob/master/slip-0044.md
+     fn coin_type(&self) -> u32;
++
++    // Qevranta: the address and key encoding constants live in
++    // `zcash_address::constants` / `zcash_keys::constants` upstream from 0.12.0.
++    // The wallet serves per-coin values (ZMR's own HRPs and prefixes) through
++    // `Parameters::constant_values`, so the accessors are carried here again.
++    fn hrp_sapling_extended_spending_key(&self) -> &'static str;
++    fn hrp_sapling_extended_full_viewing_key(&self) -> &'static str;
++    fn hrp_sapling_payment_address(&self) -> &'static str;
++    fn b58_sprout_address_prefix(&self) -> [u8; 2];
++    fn b58_pubkey_address_prefix(&self) -> [u8; 2];
++    fn b58_secret_key_prefix(&self) -> [u8; 1];
++    fn b58_script_address_prefix(&self) -> [u8; 2];
++    fn hrp_tex_address(&self) -> &'static str;
++    fn hrp_unified_address(&self) -> &'static str;
++    fn hrp_unified_fvk(&self) -> &'static str;
++    fn hrp_unified_ivk(&self) -> &'static str;
+ }
+ 
+ impl private::Sealed for NetworkType {}
+@@ -306,6 +371,94 @@ impl NetworkConstants for NetworkType {
+             NetworkType::Regtest => regtest::COIN_TYPE,
+         }
+     }
++
++    fn hrp_sapling_extended_spending_key(&self) -> &'static str {
++        match self {
++            NetworkType::Main => "secret-extended-key-main",
++            NetworkType::Test => "secret-extended-key-test",
++            NetworkType::Regtest => "secret-extended-key-regtest",
++        }
++    }
++
++    fn hrp_sapling_extended_full_viewing_key(&self) -> &'static str {
++        match self {
++            NetworkType::Main => "zxviews",
++            NetworkType::Test => "zxviewtestsapling",
++            NetworkType::Regtest => "zxviewregtestsapling",
++        }
++    }
++
++    fn hrp_sapling_payment_address(&self) -> &'static str {
++        match self {
++            NetworkType::Main => "zs",
++            NetworkType::Test => "ztestsapling",
++            NetworkType::Regtest => "zregtestsapling",
++        }
++    }
++
++    fn b58_sprout_address_prefix(&self) -> [u8; 2] {
++        match self {
++            NetworkType::Main => [0x16, 0x9a],
++            NetworkType::Test => [0x16, 0xb6],
++            NetworkType::Regtest => [0x16, 0xb6],
++        }
++    }
++
++    fn b58_pubkey_address_prefix(&self) -> [u8; 2] {
++        match self {
++            NetworkType::Main => [0x1c, 0xb8],
++            NetworkType::Test => [0x1d, 0x25],
++            NetworkType::Regtest => [0x1d, 0x25],
++        }
++    }
++
++    fn b58_secret_key_prefix(&self) -> [u8; 1] {
++        match self {
++            NetworkType::Main => [0x80],
++            NetworkType::Test => [0xef],
++            NetworkType::Regtest => [0xef],
++        }
++    }
++
++    fn b58_script_address_prefix(&self) -> [u8; 2] {
++        match self {
++            NetworkType::Main => [0x1c, 0xbd],
++            NetworkType::Test => [0x1c, 0xba],
++            NetworkType::Regtest => [0x1c, 0xba],
++        }
++    }
++
++    fn hrp_tex_address(&self) -> &'static str {
++        match self {
++            NetworkType::Main => "tex",
++            NetworkType::Test => "textest",
++            NetworkType::Regtest => "texregtest",
++        }
++    }
++
++    fn hrp_unified_address(&self) -> &'static str {
++        match self {
++            NetworkType::Main => "u",
++            NetworkType::Test => "utest",
++            NetworkType::Regtest => "uregtest",
++        }
++    }
++
++    fn hrp_unified_fvk(&self) -> &'static str {
++        match self {
++            NetworkType::Main => "uview",
++            NetworkType::Test => "uviewtest",
++            NetworkType::Regtest => "uviewregtest",
++        }
++    }
++
++    fn hrp_unified_ivk(&self) -> &'static str {
++        match self {
++            NetworkType::Main => "uivk",
++            NetworkType::Test => "uivktest",
++            NetworkType::Regtest => "uivkregtest",
++        }
++    }
+ }
+ 
+ /// Zcash consensus parameters.
+@@ -321,6 +474,16 @@ pub trait Parameters: Clone {
+     /// Returns the type of network configured by this set of consensus parameters.
+     fn network_type(&self) -> NetworkType;
+ 
++    /// Returns the network-constant values in force for these parameters.
++    ///
++    /// Qevranta addition. The default returns the upstream values for this
++    /// implementation's [`NetworkType`]. An implementation for another coin in
++    /// the Zcash family overrides this method, and thereby changes its constants
++    /// everywhere the blanket `NetworkConstants` impl reports them.
++    fn constant_values(&self) -> NetworkConstantValues {
++        NetworkConstantValues::for_network_type(self.network_type())
++    }
++
+     /// Returns the activation height for a particular network upgrade,
+     /// if an activation height has been set.
+     ///
+@@ -347,9 +510,54 @@ impl<P: Parameters> Parameters for &P {
+ 
+ impl<P: Parameters> private::Sealed for P {}
+ 
++#[allow(deprecated)]
+ impl<P: Parameters> NetworkConstants for P {
+     fn coin_type(&self) -> u32 {
+-        self.network_type().coin_type()
++        self.constant_values().coin_type
++    }
++
++    fn hrp_sapling_extended_spending_key(&self) -> &'static str {
++        self.constant_values().hrp_sapling_extended_spending_key
++    }
++
++    fn hrp_sapling_extended_full_viewing_key(&self) -> &'static str {
++        self.constant_values().hrp_sapling_extended_full_viewing_key
++    }
++
++    fn hrp_sapling_payment_address(&self) -> &'static str {
++        self.constant_values().hrp_sapling_payment_address
++    }
++
++    fn b58_sprout_address_prefix(&self) -> [u8; 2] {
++        self.constant_values().b58_sprout_address_prefix
++    }
++
++    fn b58_pubkey_address_prefix(&self) -> [u8; 2] {
++        self.constant_values().b58_pubkey_address_prefix
++    }
++
++    fn b58_secret_key_prefix(&self) -> [u8; 1] {
++        self.constant_values().b58_secret_key_prefix
++    }
++
++    fn b58_script_address_prefix(&self) -> [u8; 2] {
++        self.constant_values().b58_script_address_prefix
++    }
++
++    fn hrp_tex_address(&self) -> &'static str {
++        self.constant_values().hrp_tex_address
++    }
++
++    fn hrp_unified_address(&self) -> &'static str {
++        self.constant_values().hrp_unified_address
++    }
++
++    fn hrp_unified_fvk(&self) -> &'static str {
++        self.constant_values().hrp_unified_fvk
++    }
++
++    fn hrp_unified_ivk(&self) -> &'static str {
++        self.constant_values().hrp_unified_ivk
+     }
+ }
+ 
+@@ -806,6 +1014,19 @@ pub enum BranchId {
+     ///
+     /// The consensus branch identifier is `0x42E13092`.
+     Nu8,
++    /// The consensus rules of the Zecnero (ZMR) Genesis upgrade (Qevranta).
++    ///
++    /// The consensus branch identifier is `0x01524D5A` - Zecnero's own, not a
++    /// Zcash identifier - so no Zcash chain accepts a transaction committed to it.
++    ZmrGenesis,
++    /// The consensus rules of the Zecnero NU1 upgrade (Qevranta).
++    ///
++    /// The consensus branch identifier is `0x02524D5A`.
++    ZmrNu1,
++    /// The consensus rules of the Zecnero NU2 upgrade (Qevranta).
++    ///
++    /// The consensus branch identifier is `0x03524D5A`.
++    ZmrNu2,
+     /// The consensus rules deployed by [`NetworkUpgrade::NuTachyon`].
+     #[cfg(zcash_unstable = "nutachyon")]
+     NuTachyon,
+@@ -832,6 +1053,9 @@ impl TryFrom<u32> for BranchId {
+             0x37a5_165b => Ok(BranchId::Nu6_3),
+             0x7719_0ad9 => Ok(BranchId::Nu7),
+             0x42e1_3092 => Ok(BranchId::Nu8),
++            0x0152_4d5a => Ok(BranchId::ZmrGenesis),
++            0x0252_4d5a => Ok(BranchId::ZmrNu1),
++            0x0352_4d5a => Ok(BranchId::ZmrNu2),
+             #[cfg(zcash_unstable = "nutachyon")]
+             0xffff_fffc => Ok(BranchId::NuTachyon),
+             _ => Err("Unknown consensus branch ID"),
+@@ -855,6 +1079,9 @@ impl From<BranchId> for u32 {
+             BranchId::Nu6_3 => 0x37a5_165b,
+             BranchId::Nu7 => 0x7719_0ad9,
+             BranchId::Nu8 => 0x42e1_3092,
++            BranchId::ZmrGenesis => 0x0152_4d5a,
++            BranchId::ZmrNu1 => 0x0252_4d5a,
++            BranchId::ZmrNu2 => 0x0352_4d5a,
+             #[cfg(zcash_unstable = "nutachyon")]
+             BranchId::NuTachyon => 0xffff_fffc,
+         }
+@@ -896,6 +1123,8 @@ impl BranchId {
+             BranchId::Nu6_3 => NetworkUpgrade::Nu6_3,
+             BranchId::Nu7 => NetworkUpgrade::Nu7,
+             BranchId::Nu8 => NetworkUpgrade::Nu8,
++            // Qevranta: Zecnero's upgrades are not Zcash network upgrades.
++            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => return None,
+             #[cfg(zcash_unstable = "nutachyon")]
+             BranchId::NuTachyon => NetworkUpgrade::NuTachyon,
+         })
+@@ -962,6 +1191,8 @@ impl BranchId {
+             | BranchId::Nu6_3
+             | BranchId::Nu7 => false,
+             BranchId::Nu8 => true,
++            // Qevranta: Zecnero never adopts the Zcash v7 format.
++            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => false,
+             #[cfg(zcash_unstable = "nutachyon")]
+             BranchId::NuTachyon => true,
+         }
+@@ -976,6 +1207,8 @@ impl BranchId {
+             BranchId::Nu6_3 => true,
+             BranchId::Nu7 => false,
+             BranchId::Nu8 => false,
++            // Qevranta: Zecnero removed Sprout at Genesis.
++            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => false,
+             #[cfg(zcash_unstable = "nutachyon")]
+             BranchId::NuTachyon => false,
+         }
+@@ -990,6 +1223,8 @@ impl BranchId {
+             BranchId::Nu6_3 => true,
+             BranchId::Nu7 => true,
+             BranchId::Nu8 => true,
++            // Qevranta: Zecnero carries Sapling from Genesis (height 1).
++            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => true,
+             #[cfg(zcash_unstable = "nutachyon")]
+             BranchId::NuTachyon => true,
+         }
+@@ -1004,6 +1239,8 @@ impl BranchId {
+             BranchId::Nu6_3 => true,
+             BranchId::Nu7 => true,
+             BranchId::Nu8 => true,
++            // Qevranta: Zecnero carries Orchard from Genesis (height 1).
++            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => true,
+             #[cfg(zcash_unstable = "nutachyon")]
+             BranchId::NuTachyon => true,
+         }
+@@ -1021,6 +1258,8 @@ impl BranchId {
+             Nu6_3 => Some(OrchardProtocolRevision::V3),
+             Nu7 => Some(OrchardProtocolRevision::V3),
+             Nu8 => Some(OrchardProtocolRevision::V3),
++            // Qevranta: every Zecnero branch runs the post-NU6.2 fixed circuit.
++            ZmrGenesis | ZmrNu1 | ZmrNu2 => Some(OrchardProtocolRevision::V2),
+             #[cfg(zcash_unstable = "nutachyon")]
+             NuTachyon => Some(OrchardProtocolRevision::V3),
+         }
+@@ -1081,6 +1320,9 @@ pub mod testing {
+             BranchId::Nu6_3,
+             BranchId::Nu7,
+             BranchId::Nu8,
++            BranchId::ZmrGenesis,
++            BranchId::ZmrNu1,
++            BranchId::ZmrNu2,
+             #[cfg(zcash_unstable = "nutachyon")]
+             BranchId::NuTachyon,
+         ])
+@@ -1153,6 +1395,7 @@ mod tests {
+                 | BranchId::Nu6_3
+                 | BranchId::Nu7 => false,
+                 BranchId::Nu8 => true,
++                BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => false,
+                 #[cfg(zcash_unstable = "nutachyon")]
+                 BranchId::NuTachyon => true,
+             };

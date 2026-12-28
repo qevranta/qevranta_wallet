@@ -1,15 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["zecnero-core"]
+members = ["qevranta-core"]
 
 # Consensus constants (branch IDs, the N1/N3 and nu prefixes, coin type 8733)
-# come from the vendored zcash_protocol. The wallet library and the desktop app
-# both depend on this patch, so it must stay here.
+# come from the vendored zcash crates. The wallet library and the desktop app
+# both depend on these patches, so they must stay here.
 [patch.crates-io]
 zcash_protocol = { path = "vendor/zcash_protocol" }
+zcash_primitives = { path = "vendor/zcash_primitives" }
+zcash_address = { path = "vendor/zcash_address" }
 
 [workspace.dependencies]
-zecnero-wallet = { path = "zecnero-wallet" }
+qevranta-wallet = { path = "qevranta-wallet" }
 
 [profile.release]
 strip = true

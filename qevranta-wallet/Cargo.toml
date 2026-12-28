@@ -1,0 +1,109 @@
+[package]
+# Crate name is qevranta-wallet (renamed from zecnero-wallet, Cargo-only pass; folder names
+# were already qevranta-*). The Flutter app cdylib (rust_lib_zecnero_wallet_app) is NOT
+# renamed here -- that is a separate Dart-package pass.
+name = "qevranta-wallet"
+version = "0.4.2"
+edition = "2021"
+rust-version = "1.89"
+description = "Zecnero wallet library and CLI (transparent, Sapling and Orchard): public node, your own zecnerod or a node URL"
+license = "MIT OR Apache-2.0"
+repository = "https://gitlab.com/zecnero/zecnero-wallet"
+publish = false
+
+[lib]
+name = "qevranta_wallet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qevranta-wallet"
+path = "src/bin/zecnero-wallet.rs"
+
+[[bin]]
+name = "qevranta-multisig"
+path = "src/bin/zecnero-multisig.rs"
+
+[dependencies]
+# Base is PRISTINE upstream 0.11.0, patched additively by
+# patches/zcash_protocol-qevranta-multi-0.11.0.patch (workspace-root [patch.crates-io] ->
+# vendor/zcash_protocol). ZMR VALUES (branch ids, activation heights, and -- once step 2
+# lands the ZecneroParams override -- HRPs/prefixes/coin type 8733) are wallet-owned, with
+# the retired Zecnero fork at vendor/zcash_protocol.zecnero-fork.bak as the provenance
+# record. See v0.3.0-a2-patch-design.md sections 10 and 14.
+zcash_protocol = "=0.12.1"
+zcash_primitives = { version = "=0.32.0", default-features = false, features = ["std", "transparent-inputs", "circuits", "multicore"] }
+zcash_proofs = { version = "=0.32.0", default-features = false, features = ["local-prover", "multicore"] }
+zcash_note_encryption = "0.5.1"
+incrementalmerkletree = { version = "0.9", features = ["legacy-api"] }
+blake2b_simd = "1"
+bech32 = "0.11"
+jubjub = "0.11"
+zcash_transparent = { version = "0.13", features = ["transparent-inputs"] }
+zcash_address = "0.15.1"
+# BIP-44 transparent key derivation (AccountPrivKey, NonHardenedChildIndex,
+# TransparentKeyScope) moved out of zcash_transparent into zcash_keys 0.18 in
+# the 0.32 stack. `transparent-inputs` is what gates AccountPrivKey.
+zcash_keys = { version = "0.18.1", features = ["transparent-inputs"] }
+# Script interpreter and standard-script solver (already used by zcash_transparent); the
+# multisig tool runs each signed input through it before broadcasting.
+zcash_script = { version = "0.7", default-features = false, features = ["std", "signature-validation"] }
+sapling = { package = "sapling-crypto", version = "0.10" }
+orchard = { version = "=0.17.0", default-features = false }
+zip32 = "0.3"
+secp256k1 = { version = "0.33", features = ["alloc", "recovery"] }
+bip0039 = { version = "0.12", features = ["std"] }
+bs58 = { version = "0.5", features = ["check"] }
+bip32 = { version = "0.6", default-features = false, features = ["alloc"] }
+sha2 = "0.10"
+ripemd = "0.1"
+hex = "0.4"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = { version = "1", features = ["zeroize_derive"] }
+rand = "0.8"
+# Stateless OS entropy for the zcash-family builder APIs (sapling-crypto 0.9 / orchard 0.16
+# take rand_core 0.10's R: Rng). getrandom 0.4's SysRng is a zero-sized TryRng over the OS
+# source; the sys_rng feature re-exports rand_core 0.10 so we can adapt it into an infallible
+# Rng with rand_core::UnwrapErr. Wallet entropy (salts, fill_bytes) stays on rand 0.8 --
+# two rand versions coexist here by design.
+getrandom = { version = "0.4", features = ["sys_rng"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json", "tls", "socks-proxy"] }
+base64 = "0.22"
+thiserror = "1"
+dirs = "5"
+url = "2"
+clap = { version = "4", features = ["derive"] }
+rpassword = "7"
+fs2 = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+# zecnero-multisig keygen --random: getrandom(2) called directly (no fallback), and the
+# terminal's type-ahead discarded before the Mainnet confirmation prompt.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+# regtest_multisig drives the CLI's hidden key prompt through a pseudo-terminal.
+libc = "0.2"
+
+# [patch.crates-io] intentionally NOT declared here: a patch table in a non-root manifest is
+# ignored by cargo ("patch for the non root package will be ignored"). Both vendored crates
+# (zcash_protocol 0.11.0, zcash_primitives 0.31.1) are patched at the WORKSPACE ROOT
+# Cargo.toml. Keep them consolidated there -- one place, one truth.
+[profile.dev]
+debug = 0
+
+[profile.release]
+debug = 0
+# The mingw import stubs carry the build directory in their COFF symbol
+# names ("_head__home_<user>_..."), which --remap-path-prefix cannot reach.
+strip = "symbols"
+
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.secp256k1-sys]
+opt-level = 3

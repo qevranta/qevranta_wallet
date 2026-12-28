@@ -16,7 +16,10 @@ The public key is published at keys.openpgp.org, and it will also appear on qevr
 - Anything that lets wallet traffic leave Tor while Tor is switched on, or lets a send bypass the killswitch
 - Anything that lets a wallet file or backup be read or changed without the passphrase
 - Bugs in the release process, including signing and checksums
+- Issues with patches and gating
 
 ## Known limitations
 
 These are documented, so they are not new reports: Android builds are experimental, Windows builds are not code-signed, and the device lock on Android is a screen gate rather than key protection.
+
+Deleting a wallet removes its encrypted wallet file (after a best-effort random-data overwrite). It is not a secure erase: flash storage (phones, SSDs) and copy-on-write or snapshot-capable filesystems may keep the old blocks, so the ciphertext can outlive the delete. The bytes left behind are encrypted; the passphrase is never written to disk.

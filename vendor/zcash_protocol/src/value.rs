@@ -7,9 +7,6 @@ use core::ops::{Add, Div, Mul, Neg, Sub};
 use corez::io;
 
 #[cfg(feature = "std")]
-use std::error;
-
-#[cfg(feature = "std")]
 use memuse::DynamicUsage;
 
 pub const COIN: u64 = 1_0000_0000;
@@ -515,8 +512,7 @@ pub enum BalanceError {
     Underflow,
 }
 
-#[cfg(feature = "std")]
-impl error::Error for BalanceError {}
+impl core::error::Error for BalanceError {}
 
 impl fmt::Display for BalanceError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -551,7 +547,7 @@ pub mod testing {
     ///
     /// # Panics
     ///
-    /// Panics if `amount` exceeds [`MAX_MONEY`](super::MAX_MONEY).
+    /// Panics if `amount` exceeds [`super::MAX_MONEY`].
     pub fn zats(amount: u64) -> Zatoshis {
         Zatoshis::const_from_u64(amount)
     }

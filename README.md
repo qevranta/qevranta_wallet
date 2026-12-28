@@ -4,29 +4,34 @@
 
 # Qevranta Wallet
 
-Qevranta Wallet is a non-custodial, Tor-routed wallet for shielded ZMR (Zecnero). Your keys are created and kept on your device. Qevranta does not hold your funds or your recovery phrase.
+Qevranta Wallet is a non-custodial, Tor-routed wallet for shielded ZMR (Zecnero) and ZEC (Zcash). Your keys are created and kept on your device. Qevranta does not hold your funds or your recovery phrase.
 
 > **Qevranta Wallet is an independent, community-built project. It is not an official Zecnero wallet, and it is not affiliated with, endorsed by, or maintained by the Zecnero project.** See [Relationship to the Zecnero project](#relationship-to-the-zecnero-project) below.
 
-> **Status:** 0.2.0. Platforms: Windows, Android, Linux (beta). Zecnero wallets not linked from zecnero.org are community projects. Qevranta is built from the official Zecnero libraries; relationships and provenance are documented below.
+> **Status:** 0.3.0. Platforms: Windows, Android, Linux (beta).
+> 0.3.0 adds **ZEC (Zcash) support** — mainnet, shielded sends/receives, the Ironwood pool — and an **in-app swap** between ZMR and ZEC with third-party providers. Zecnero wallets not linked from zecnero.org are community projects. Qevranta is built from the official Zecnero libraries; relationships and provenance are documented below.
 
-## Relationship to the Zecnero project
+## Relationship to the Zecnero project and Zcash Foundation
 
-- **Qevranta Wallet is independent software.** It is not developed, operated, reviewed, or endorsed by the Zecnero project, its maintainers, or the operators of zecnero.org. Nothing in this repository or in the app should be read as an official Zecnero product.
-- **It is built on the official open-source Zecnero libraries.** `zecnero-wallet/` in this repository is the upstream Zecnero wallet library, vendored with its original license intact. `zecnero-core/` is Qevranta's own MIT-licensed service layer built on top of it (see [Third-party components](#third-party-components) and [THIRD_PARTY.md](THIRD_PARTY.md)).
-- **The ZMR coin mark** is used only to identify which currency a wallet holds (for example, next to a balance), which the Zecnero project permits for third-party wallets. Qevranta's name, icons, and branding are Qevranta's own.
-- **The only official Zecnero software and sites are those linked from zecnero.org.** For official wallets, documentation, and downloads, refer there. This repository's releases are published at the [Qevranta releases](https://github.com/qevranta/qevranta_wallet/releases) page and nowhere else.
+- **Qevranta Wallet is independent software.** It is not developed, operated, reviewed, or endorsed by the Zecnero project or Zcash Foundation, its maintainers, or the operators of zecnero.org. Nothing in this repository or in the app should be read as an official Zecnero product.
+- **It is built on the official open-source Zecnero libraries.** `qevranta-wallet/` in this repository is the upstream Zecnero wallet library, vendored with its original license intact (renamed `qevranta-wallet`; the upstream tree keeps its own LICENSE). `qevranta-core/` is Qevranta's own MIT-licensed service layer built on top of it (see [Third-party components](#third-party-components) and [THIRD_PARTY.md](THIRD_PARTY.md)).
+- **The ZMR and ZEC coin marks** are used only to identify which currency a wallet holds (for example, next to a balance), which the respective projects permit for third-party wallets. Qevranta's name, icons, and branding are Qevranta's own.
+- **The only official Zecnero software and sites are those linked from zecnero.org; the official Zcash software and sites are those linked from z.cash.** For official wallets, documentation, and downloads, refer there. This repository's releases are published at the [Qevranta releases](https://github.com/qevranta/qevranta_wallet/releases) page and nowhere else.
 
 ## Features
 
-- Create a wallet and back up its 24-word recovery phrase
-- Send and receive shielded ZMR, with QR codes for addresses
+- **Two coins, one app.** ZMR (Zecnero) and ZEC (Zcash) wallets live side by side; the wallet list sorts by coin and shows each wallet's coin.
+- Create a ZMR or ZEC wallet and back up its 24-word recovery phrase
+- Send and receive shielded coins, with QR codes for addresses
 - Balances and transaction history
+- **ZEC Ironwood (NU6.3) support** — the second Orchard-protocol pool, visible in the balance and spendable, with a "Shield balance to Ironwood" action
+- **In-app swap** between ZMR and ZEC, with third-party providers (Trocador and SageSwap, routed over the wallet's own Tor connection). Qevranta is not the swap provider and cannot reverse or recover a swap; provider and swap ID are shown in the app and recorded alongside your transactions for recovery
 - Tor routing built into the app itself (no external Tor binary), with a killswitch that blocks all wallet traffic unless Tor is connected
-- Mining payouts: view mined balances and shield them with one tap (optional auto-shield)
-- Built-in node directory, or connect your own node
+- Built-in node directory with a Qevranta .onion preset per coin and network (ZMR mainnet, ZMR testnet, ZEC mainnet), or connect your own node
+- Mining payouts (ZMR): view mined balances and shield them with one tap (optional auto-shield)
 - Lock screen, device lock, re-authentication for sensitive actions, and clipboard protection
 - Encrypted seed backup files with a separate backup passphrase
+- **Reveal your recovery phrase** in Settings (passphrase-gated, masked until tapped, auto-hides)
 
 ## Security model
 
@@ -36,6 +41,24 @@ Qevranta Wallet is a non-custodial, Tor-routed wallet for shielded ZMR (Zecnero)
 - Your passphrase is stretched with Argon2id. Wallet data is sealed with XChaCha20-Poly1305.
 - Your 24-word recovery phrase is the only backup. Anyone with it can spend your funds. If you lose it, nobody can recover the funds, including the developers.
 - Do not share your recovery phrase, wallet files or logs.
+
+## Known limitations
+
+- **ZEC swap and ZEC sync depend on third-party nodes** — either the built-in Qevranta onion node or your own node. A node that is down or out of sync will block that coin's operations.
+- **Swaps are with third-party providers** (Trocador, SageSwap and their partner exchanges; SageSwap does not support any of our coins at this time). They see the swap details. Qevranta does not custody, reverse or insure a swap.
+- **Android builds are experimental.** The device lock on Android is a screen gate rather than key protection.
+- **Windows builds are not code-signed** (SmartScreen may warn).
+- **Linux builds are beta** and have not yet been tested on physical Linux hardware.
+- **Deleting a wallet is not a secure erase.** The encrypted wallet file is overwritten then removed, but flash storage and copy-on-write filesystems may keep old blocks. The remaining bytes are ciphertext.
+- **No per-coin storage folders yet** — wallets of both coins share one data folder; a per-coin layout is planned.
+- **Wallet data location** is `%LOCALAPPDATA%\qevranta_wallets` on Windows (migrated automatically from the older `zecnero_wallet` folder on first launch).
+
+## Roadmap
+
+- **Monero (XMR) support**
+- **More swap partners**
+- **PQ transparent addresses
+- **gRPC capability** (lightwalletd-style light client support)
 
 ## Report a vulnerability
 
@@ -60,19 +83,19 @@ certutil -hashfile <downloaded-file> SHA256
 The hash output must match the corresponding line in `SHA256SUMS.txt`. If any check fails, delete the file.
 
 ### Windows
-- `QevrantaSetup-0.2.0.exe` — installer (Start menu, uninstaller). Or `Qevranta-0.2.0-win64-portable.zip` — extract anywhere, run `qevranta_wallet.exe`.
+- `QevrantaSetup-0.3.0.exe` — installer (Start menu, uninstaller). Or `Qevranta-0.3.0-win64-portable.zip` — extract anywhere, run `qevranta_wallet.exe`.
 - Windows SmartScreen may warn about an unknown publisher, because the build is not code-signed. Only continue if the signature and hash checks both passed.
-- Uninstalling never touches your wallet data (`%LOCALAPPDATA%\zecnero_wallet`).
+- Uninstalling never touches your wallet data (`%LOCALAPPDATA%\qevranta_wallets`).
 
 ### Android
-- `Qevranta-0.2.0.apk` — universal APK. Enable "install unknown apps" for your browser/file manager, then install.
+- `Qevranta-0.3.0.apk` — universal APK. Enable "install unknown apps" for your browser/file manager, then install.
 - Signed with a dedicated 30-year key. Verify the certificate (apksigner or any APK-info app):
   ```
   SHA-256: B0:CE:9A:24:20:CD:DD:7A:03:B8:95:F8:4C:71:A2:7D:F8:6F:C3:B6:C2:C2:DB:26:E3:EB:59:A9:73:F2:30:87
   ```
 
 ### Linux (beta)
-- `Qevranta-0.2.0-x86_64.AppImage` — `chmod +x` and run (most desktop environments let you double-click).
+- `Qevranta-0.3.0-x86_64.AppImage` — `chmod +x` and run (most desktop environments let you double-click).
 - Beta: fully built from the same source and its Tor stack is verified end-to-end, but the desktop UI has not yet been tested on physical Linux hardware. Built against glibc 2.35 (Ubuntu 22.04 era).
 
 ## Build from source
@@ -80,8 +103,8 @@ The hash output must match the corresponding line in `SHA256SUMS.txt`. If any ch
 ### Requirements
 
 - Flutter 3.50.x (stable) for your target platform. The app requires Dart `^3.14.2`.
-- Windows: Visual Studio 2022 with the "Desktop development with C++" workload and a Windows 10/11 SDK; Rust 1.88+ (MSVC toolchain).
-- Linux: clang, cmake, ninja-build, pkg-config, libgtk-3-dev, liblzma-dev, libstdc++-12-dev; Rust 1.88+.
+- Windows: Visual Studio 2022 with the "Desktop development with C++" workload and a Windows 10/11 SDK; Rust 1.91+ (MSVC toolchain).
+- Linux: clang, cmake, ninja-build, pkg-config, libgtk-3-dev, liblzma-dev, libstdc++-12-dev; Rust 1.91+.
 - Android: Android SDK + NDK; release builds need your own signing keystore configured in `android/key.properties`.
 - Git
 
@@ -89,7 +112,7 @@ The hash output must match the corresponding line in `SHA256SUMS.txt`. If any ch
 
 ```powershell
 git clone https://github.com/qevranta/qevranta_wallet.git
-cd qevranta_wallet\zecnero_wallet_app\rust\tor-embedded
+cd qevranta_wallet\qevranta_wallet_app\rust\tor-embedded
 cargo build --release          # IMPORTANT: build the Tor staticlib FIRST
 cd ..\..
 flutter pub get
@@ -98,27 +121,31 @@ flutter build windows --release
 
 Tor (arti) is compiled into the app itself — there is no external Tor binary and no fetch step. The `cargo build --release` inside `rust/tor-embedded` must run before the Flutter build; the app links the resulting static library and the build fails otherwise. Linux: use `flutter build linux --release` instead. Android: `flutter build apk --release`.
 
-Release builds are written to the `build/` directory of your platform's runner (e.g. `zecnero_wallet_app\build\windows\x64\runner\Release\`). Debug builds are not for distribution.
+Release builds are written to the `build/` directory of your platform's runner (e.g. `qevranta_wallet_app\build\windows\x64\runner\Release\`). Debug builds are not for distribution.
 
 ## Project layout
 
 ```
-zecnero_wallet_app/        Flutter app (Windows, Linux, Android) — Qevranta
-  lib/                     Dart UI and services
-  rust/                    Rust bridge crate (flutter_rust_bridge)
-  rust/tor-embedded/       In-process Tor client used on all platforms
-  windows/ linux/ android/ Platform runners and build config
-zecnero-core/              Qevranta wallet service layer built on zecnero-wallet
-zecnero-wallet/            Wallet library and CLI (upstream Zecnero, vendored)
-vendor/zcash_protocol/     Vendored consensus constants (patched)
-patches/                   Patches applied to upstream crates
+qevranta_wallet_app/       Flutter app (Windows, Linux, Android) — Qevranta 
+  lib/                     Dart UI and services — Qevranta 
+  rust/                    Rust bridge crate (flutter_rust_bridge) — Qevranta 
+  rust/tor-embedded/       In-process Tor client used on all platforms — Qevranta wrapper around Arti
+  rust_builder/            Build glue from the flutter_rust_bridge template — upstream, do not edit
+  windows/ linux/ android/ Platform runners and build config — Qevranta 
+qevranta-core/             Qevranta wallet service layer built on qevranta-wallet
+qevranta-wallet/           Wallet library and CLI — upstream Zecnero, vendored, do not edit
+vendor/zcash_protocol/     Zcash-family consensus constants (vendored) — do not edit
+patches/                   Patches applied to upstream crates (see PROVENANCE.md for authorship)
 ```
+
+See [PROVENANCE.md](PROVENANCE.md) for the folder-by-folder provenance table
+(author, origin, license, and exactly what Qevranta changed).
 
 The vendored upstream trees keep their own original READMEs, docs, and licenses, exactly as published by the Zecnero project; they are not edited by Qevranta. All patching is isolated under `patches/`.
 
 ## Third-party components
 
-- [zecnero-wallet](zecnero-wallet/README.md) and `zecnero-core`: MIT OR Apache-2.0 (wallet library), MIT (core)
+- [qevranta-wallet](qevranta-wallet/README.md) and `qevranta-core`: MIT OR Apache-2.0 (wallet library), MIT (core)
 - `zcash_protocol` (vendored and patched): MIT OR Apache-2.0, see [vendor/zcash_protocol](vendor/zcash_protocol)
 - Arti, the Tor Project's Rust Tor client: its own license
 - Flutter, Dart packages, and `flutter_rust_bridge`: their own licenses
@@ -127,4 +154,4 @@ See [THIRD_PARTY.md](THIRD_PARTY.md) for the full list.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Components in `zecnero-wallet/` and `vendor/` keep their own licenses as described above.
+MIT. See [LICENSE](LICENSE). Components in `qevranta-wallet/` and `vendor/` keep their own licenses as described above.

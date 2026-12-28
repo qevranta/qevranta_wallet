@@ -5,6 +5,7 @@ use core::convert::TryFrom;
 use core::fmt;
 use core::num::TryFromIntError;
 use core::ops::{Add, Bound, RangeBounds, Sub};
+use core::time::Duration;
 
 #[cfg(feature = "std")]
 use memuse::DynamicUsage;
@@ -25,15 +26,94 @@ memuse::impl_no_dynamic_usage!(BlockHeight);
 /// The height of the genesis block on a network.
 pub const H0: BlockHeight = BlockHeight(0);
 
-/// The target time between blocks, in seconds (the post-Blossom target spacing).
-pub const SECONDS_PER_BLOCK: u32 = 75;
+/// The greatest valid `nExpiryHeight` of a non-coinbase transaction.
+///
+/// Expiry heights share the range of `nLockTime` values that denote block heights, as
+/// specified in [ZIP 203]; a larger nonzero expiry height is invalid under the consensus
+/// rules of [§ 7.1.2 Transaction Consensus Rules].
+///
+/// [ZIP 203]: https://zips.z.cash/zip-0203
+/// [§ 7.1.2 Transaction Consensus Rules]: https://zips.z.cash/protocol/protocol.pdf#txnconsensus
+pub const MAX_TX_EXPIRY_HEIGHT: BlockHeight = BlockHeight(499_999_999);
 
-/// The approximate number of blocks produced per hour at [`SECONDS_PER_BLOCK`].
-pub const BLOCKS_PER_HOUR: u32 = 3600 / SECONDS_PER_BLOCK;
+/// The factor by which NU7 divides the target block spacing, from 75 seconds to 25 seconds
+/// ([ZIP 218]'s `NU7PoWTargetSpacingRatio`).
+///
+/// A duration that spans `n` blocks before NU7 activation spans `n` times this ratio after it.
+///
+/// [ZIP 218]: https://zips.z.cash/zip-0218
+pub const NU7_POW_TARGET_SPACING_RATIO: u32 = 3;
+
+/// The default transaction expiry delta, in blocks, for transactions targeting a height before
+/// Blossom activation ([ZIP 203]).
+///
+/// [ZIP 203]: https://zips.z.cash/zip-0203
+pub const OVERWINTER_DEFAULT_TX_EXPIRY_DELTA: u32 = 20;
+
+/// The default transaction expiry delta, in blocks, for transactions targeting a height from
+/// Blossom activation until NU7 activation ([ZIP 203]). It is about 50 minutes at the 75-second
+/// target block spacing.
+///
+/// [ZIP 203]: https://zips.z.cash/zip-0203#changes-for-blossom
+pub const BLOSSOM_DEFAULT_TX_EXPIRY_DELTA: u32 = 40;
+
+/// The default transaction expiry delta, in blocks, for transactions targeting a height from NU7
+/// activation onward ([ZIP 218]): 120 blocks, the same 50 minutes as
+/// [`BLOSSOM_DEFAULT_TX_EXPIRY_DELTA`] at the 25-second target block spacing.
+///
+/// [ZIP 218]: https://zips.z.cash/zip-0218#default-expiry-delta
+pub const NU7_DEFAULT_TX_EXPIRY_DELTA: u32 =
+    NU7_POW_TARGET_SPACING_RATIO * BLOSSOM_DEFAULT_TX_EXPIRY_DELTA;
+
+/// Returns the default transaction expiry delta for a consensus branch.
+///
+/// The expiry height of a transaction is the greatest height of a block that can include the
+/// transaction ([ZIP 203]). The expiry delta of a non-coinbase transaction is the number of
+/// blocks from the height that the transaction is built for, up to its expiry height.
+/// `zcash_primitives::transaction::builder::Builder` is one user of this value. When its caller
+/// does not set an expiry height, the builder adds this delta to the height that the transaction
+/// is built for.
+///
+/// - **Preconditions:** None.
+/// - **Inputs:** `consensus_branch_id` is the branch whose rules the transaction is built under.
+/// - **Outputs:** The delta, in blocks.
+/// - **Side effects:** None.
+///
+/// [ZIP 203]: https://zips.z.cash/zip-0203
+pub fn default_tx_expiry_delta(consensus_branch_id: BranchId) -> u32 {
+    match consensus_branch_id {
+        BranchId::Sprout | BranchId::Overwinter | BranchId::Sapling => {
+            OVERWINTER_DEFAULT_TX_EXPIRY_DELTA
+        }
+        BranchId::Blossom
+        | BranchId::Heartwood
+        | BranchId::Canopy
+        | BranchId::Nu5
+        | BranchId::Nu6
+        | BranchId::Nu6_1
+        | BranchId::Nu6_2
+        | BranchId::Nu6_3 => BLOSSOM_DEFAULT_TX_EXPIRY_DELTA,
+        BranchId::Nu7 => NU7_DEFAULT_TX_EXPIRY_DELTA,
+        BranchId::Nu8 => NU7_DEFAULT_TX_EXPIRY_DELTA,
+        // Qevranta: ZMR chains run 75-second spacing on every branch (no NU7).
+        BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => {
+            BLOSSOM_DEFAULT_TX_EXPIRY_DELTA
+        }
+        #[cfg(zcash_unstable = "nutachyon")]
+        BranchId::NuTachyon => NU7_DEFAULT_TX_EXPIRY_DELTA,
+    }
+}
 
 impl BlockHeight {
     pub const fn from_u32(v: u32) -> BlockHeight {
         BlockHeight(v)
+    }
+
+    /// Returns this height as a `u32`, for constant contexts in which `u32::from` cannot be
+    /// called.
+    #[cfg(feature = "local-consensus")]
+    pub(crate) const fn to_u32(self) -> u32 {
+        self.0
     }
 
     /// Subtracts the provided value from this height, returning [`H0`] if this would result in
@@ -212,6 +292,51 @@ pub(crate) mod private {
     pub trait Sealed {}
 }
 
+/// The values of the network constants for one network, as a plain struct.
+///
+/// Qevranta addition: upstream's `NetworkConstants` is sealed, so a downstream
+/// `Parameters` implementation cannot vary its address encodings or coin type.
+/// `Parameters::constant_values` returns these values; the blanket
+/// `NetworkConstants` impl forwards to it, so an implementation that overrides
+/// `constant_values` changes its constants everywhere they are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkConstantValues {
+    /// The SLIP-44 coin type.
+    pub coin_type: u32,
+    pub hrp_sapling_extended_spending_key: &'static str,
+    pub hrp_sapling_extended_full_viewing_key: &'static str,
+    pub hrp_sapling_payment_address: &'static str,
+    pub b58_sprout_address_prefix: [u8; 2],
+    pub b58_pubkey_address_prefix: [u8; 2],
+    pub b58_secret_key_prefix: [u8; 1],
+    pub b58_script_address_prefix: [u8; 2],
+    pub hrp_tex_address: &'static str,
+    pub hrp_unified_address: &'static str,
+    pub hrp_unified_fvk: &'static str,
+    pub hrp_unified_ivk: &'static str,
+}
+
+impl NetworkConstantValues {
+    /// The upstream constant values for a Zcash network type.
+    pub fn for_network_type(network_type: NetworkType) -> Self {
+        Self {
+            coin_type: network_type.coin_type(),
+            hrp_sapling_extended_spending_key: network_type.hrp_sapling_extended_spending_key(),
+            hrp_sapling_extended_full_viewing_key: network_type
+                .hrp_sapling_extended_full_viewing_key(),
+            hrp_sapling_payment_address: network_type.hrp_sapling_payment_address(),
+            b58_sprout_address_prefix: network_type.b58_sprout_address_prefix(),
+            b58_pubkey_address_prefix: network_type.b58_pubkey_address_prefix(),
+            b58_secret_key_prefix: network_type.b58_secret_key_prefix(),
+            b58_script_address_prefix: network_type.b58_script_address_prefix(),
+            hrp_tex_address: network_type.hrp_tex_address(),
+            hrp_unified_address: network_type.hrp_unified_address(),
+            hrp_unified_fvk: network_type.hrp_unified_fvk(),
+            hrp_unified_ivk: network_type.hrp_unified_ivk(),
+        }
+    }
+}
+
 /// Constants associated with a given Zcash network.
 pub trait NetworkConstants: private::Sealed + Clone {
     /// The coin type for ZEC, as defined by [SLIP 44].
@@ -219,79 +344,20 @@ pub trait NetworkConstants: private::Sealed + Clone {
     /// [SLIP 44]: https://github.com/satoshilabs/slips/blob/master/slip-0044.md
     fn coin_type(&self) -> u32;
 
-    /// Returns the human-readable prefix for Bech32-encoded Sapling extended spending keys
-    /// for the network to which this NetworkConstants value applies.
-    ///
-    /// Defined in [ZIP 32].
-    ///
-    /// [ZIP 32]: https://github.com/zcash/zips/blob/main/zips/zip-0032.rst
+    // Qevranta: the address and key encoding constants live in
+    // `zcash_address::constants` / `zcash_keys::constants` upstream from 0.12.0.
+    // The wallet serves per-coin values (ZMR's own HRPs and prefixes) through
+    // `Parameters::constant_values`, so the accessors are carried here again.
     fn hrp_sapling_extended_spending_key(&self) -> &'static str;
-
-    /// Returns the human-readable prefix for Bech32-encoded Sapling extended full
-    /// viewing keys for the network to which this NetworkConstants value applies.
-    ///
-    /// Defined in [ZIP 32].
-    ///
-    /// [ZIP 32]: https://github.com/zcash/zips/blob/master/zip-0032.rst
     fn hrp_sapling_extended_full_viewing_key(&self) -> &'static str;
-
-    /// Returns the Bech32-encoded human-readable prefix for Sapling payment addresses
-    /// for the network to which this NetworkConstants value applies.
-    ///
-    /// Defined in section 5.6.4 of the [Zcash Protocol Specification].
-    ///
-    /// [Zcash Protocol Specification]: https://github.com/zcash/zips/blob/main/rendered/protocol/protocol.pdf
     fn hrp_sapling_payment_address(&self) -> &'static str;
-
-    /// Returns the human-readable prefix for Base58Check-encoded Sprout
-    /// payment addresses for the network to which this NetworkConstants value
-    /// applies.
-    ///
-    /// Defined in the [Zcash Protocol Specification section 5.6.3][sproutpaymentaddrencoding].
-    ///
-    /// [sproutpaymentaddrencoding]: https://zips.z.cash/protocol/protocol.pdf#sproutpaymentaddrencoding
     fn b58_sprout_address_prefix(&self) -> [u8; 2];
-
-    /// Returns the human-readable prefix for Base58Check-encoded transparent
-    /// pay-to-public-key-hash payment addresses for the network to which this NetworkConstants value
-    /// applies.
     fn b58_pubkey_address_prefix(&self) -> [u8; 2];
-
-    /// Returns the human-readable prefix for Base58Check-encoded transparent secret key for the
-    /// network to which this NetworkConstants value applies.
     fn b58_secret_key_prefix(&self) -> [u8; 1];
-
-    /// Returns the human-readable prefix for Base58Check-encoded transparent pay-to-script-hash
-    /// payment addresses for the network to which this NetworkConstants value applies.
     fn b58_script_address_prefix(&self) -> [u8; 2];
-
-    /// Returns the Bech32-encoded human-readable prefix for TEX addresses, for the
-    /// network to which this `NetworkConstants` value applies.
-    ///
-    /// Defined in [ZIP 320].
-    ///
-    /// [ZIP 320]: https://zips.z.cash/zip-0320
     fn hrp_tex_address(&self) -> &'static str;
-
-    /// The HRP for a Bech32m-encoded mainnet Unified Address.
-    ///
-    /// Defined in [ZIP 316][zip-0316].
-    ///
-    /// [zip-0316]: https://zips.z.cash/zip-0316
     fn hrp_unified_address(&self) -> &'static str;
-
-    /// The HRP for a Bech32m-encoded mainnet Unified FVK.
-    ///
-    /// Defined in [ZIP 316][zip-0316].
-    ///
-    /// [zip-0316]: https://zips.z.cash/zip-0316
     fn hrp_unified_fvk(&self) -> &'static str;
-
-    /// The HRP for a Bech32m-encoded mainnet Unified IVK.
-    ///
-    /// Defined in [ZIP 316][zip-0316].
-    ///
-    /// [zip-0316]: https://zips.z.cash/zip-0316
     fn hrp_unified_ivk(&self) -> &'static str;
 }
 
@@ -308,100 +374,121 @@ impl NetworkConstants for NetworkType {
 
     fn hrp_sapling_extended_spending_key(&self) -> &'static str {
         match self {
-            NetworkType::Main => mainnet::HRP_SAPLING_EXTENDED_SPENDING_KEY,
-            NetworkType::Test => testnet::HRP_SAPLING_EXTENDED_SPENDING_KEY,
-            NetworkType::Regtest => regtest::HRP_SAPLING_EXTENDED_SPENDING_KEY,
+            NetworkType::Main => "secret-extended-key-main",
+            NetworkType::Test => "secret-extended-key-test",
+            NetworkType::Regtest => "secret-extended-key-regtest",
         }
     }
 
     fn hrp_sapling_extended_full_viewing_key(&self) -> &'static str {
         match self {
-            NetworkType::Main => mainnet::HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY,
-            NetworkType::Test => testnet::HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY,
-            NetworkType::Regtest => regtest::HRP_SAPLING_EXTENDED_FULL_VIEWING_KEY,
+            NetworkType::Main => "zxviews",
+            NetworkType::Test => "zxviewtestsapling",
+            NetworkType::Regtest => "zxviewregtestsapling",
         }
     }
 
     fn hrp_sapling_payment_address(&self) -> &'static str {
         match self {
-            NetworkType::Main => mainnet::HRP_SAPLING_PAYMENT_ADDRESS,
-            NetworkType::Test => testnet::HRP_SAPLING_PAYMENT_ADDRESS,
-            NetworkType::Regtest => regtest::HRP_SAPLING_PAYMENT_ADDRESS,
+            NetworkType::Main => "zs",
+            NetworkType::Test => "ztestsapling",
+            NetworkType::Regtest => "zregtestsapling",
         }
     }
 
     fn b58_sprout_address_prefix(&self) -> [u8; 2] {
         match self {
-            NetworkType::Main => mainnet::B58_SPROUT_ADDRESS_PREFIX,
-            NetworkType::Test => testnet::B58_SPROUT_ADDRESS_PREFIX,
-            NetworkType::Regtest => regtest::B58_SPROUT_ADDRESS_PREFIX,
+            NetworkType::Main => [0x16, 0x9a],
+            NetworkType::Test => [0x16, 0xb6],
+            NetworkType::Regtest => [0x16, 0xb6],
         }
     }
 
     fn b58_pubkey_address_prefix(&self) -> [u8; 2] {
         match self {
-            NetworkType::Main => mainnet::B58_PUBKEY_ADDRESS_PREFIX,
-            NetworkType::Test => testnet::B58_PUBKEY_ADDRESS_PREFIX,
-            NetworkType::Regtest => regtest::B58_PUBKEY_ADDRESS_PREFIX,
+            NetworkType::Main => [0x1c, 0xb8],
+            NetworkType::Test => [0x1d, 0x25],
+            NetworkType::Regtest => [0x1d, 0x25],
         }
     }
 
     fn b58_secret_key_prefix(&self) -> [u8; 1] {
         match self {
-            NetworkType::Main => mainnet::B58_SECRET_KEY_PREFIX,
-            NetworkType::Test => testnet::B58_SECRET_KEY_PREFIX,
-            NetworkType::Regtest => regtest::B58_SECRET_KEY_PREFIX,
+            NetworkType::Main => [0x80],
+            NetworkType::Test => [0xef],
+            NetworkType::Regtest => [0xef],
         }
     }
 
     fn b58_script_address_prefix(&self) -> [u8; 2] {
         match self {
-            NetworkType::Main => mainnet::B58_SCRIPT_ADDRESS_PREFIX,
-            NetworkType::Test => testnet::B58_SCRIPT_ADDRESS_PREFIX,
-            NetworkType::Regtest => regtest::B58_SCRIPT_ADDRESS_PREFIX,
+            NetworkType::Main => [0x1c, 0xbd],
+            NetworkType::Test => [0x1c, 0xba],
+            NetworkType::Regtest => [0x1c, 0xba],
         }
     }
 
     fn hrp_tex_address(&self) -> &'static str {
         match self {
-            NetworkType::Main => mainnet::HRP_TEX_ADDRESS,
-            NetworkType::Test => testnet::HRP_TEX_ADDRESS,
-            NetworkType::Regtest => regtest::HRP_TEX_ADDRESS,
+            NetworkType::Main => "tex",
+            NetworkType::Test => "textest",
+            NetworkType::Regtest => "texregtest",
         }
     }
 
     fn hrp_unified_address(&self) -> &'static str {
         match self {
-            NetworkType::Main => mainnet::HRP_UNIFIED_ADDRESS,
-            NetworkType::Test => testnet::HRP_UNIFIED_ADDRESS,
-            NetworkType::Regtest => regtest::HRP_UNIFIED_ADDRESS,
+            NetworkType::Main => "u",
+            NetworkType::Test => "utest",
+            NetworkType::Regtest => "uregtest",
         }
     }
 
     fn hrp_unified_fvk(&self) -> &'static str {
         match self {
-            NetworkType::Main => mainnet::HRP_UNIFIED_FVK,
-            NetworkType::Test => testnet::HRP_UNIFIED_FVK,
-            NetworkType::Regtest => regtest::HRP_UNIFIED_FVK,
+            NetworkType::Main => "uview",
+            NetworkType::Test => "uviewtest",
+            NetworkType::Regtest => "uviewregtest",
         }
     }
 
     fn hrp_unified_ivk(&self) -> &'static str {
         match self {
-            NetworkType::Main => mainnet::HRP_UNIFIED_IVK,
-            NetworkType::Test => testnet::HRP_UNIFIED_IVK,
-            NetworkType::Regtest => regtest::HRP_UNIFIED_IVK,
+            NetworkType::Main => "uivk",
+            NetworkType::Test => "uivktest",
+            NetworkType::Regtest => "uivkregtest",
         }
     }
 }
 
 /// Zcash consensus parameters.
+///
+/// # Activation order
+///
+/// Network upgrades activate in the order of [`UPGRADES_IN_ORDER`]. An implementation MUST
+/// respect that order: if a network upgrade has an activation height, then every earlier
+/// upgrade has an activation height that is no greater. Two upgrades may share an activation
+/// height. Every function that takes consensus parameters assumes this order, and its result is
+/// unspecified for an implementation that violates it.
 pub trait Parameters: Clone {
     /// Returns the type of network configured by this set of consensus parameters.
     fn network_type(&self) -> NetworkType;
 
+    /// Returns the network-constant values in force for these parameters.
+    ///
+    /// Qevranta addition. The default returns the upstream values for this
+    /// implementation's [`NetworkType`]. An implementation for another coin in
+    /// the Zcash family overrides this method, and thereby changes its constants
+    /// everywhere the blanket `NetworkConstants` impl reports them.
+    fn constant_values(&self) -> NetworkConstantValues {
+        NetworkConstantValues::for_network_type(self.network_type())
+    }
+
     /// Returns the activation height for a particular network upgrade,
     /// if an activation height has been set.
+    ///
+    /// The heights returned for the network upgrades MUST respect the
+    /// [activation order](Parameters#activation-order).
     fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight>;
 
     /// Determines whether the specified network upgrade is active as of the
@@ -423,53 +510,54 @@ impl<P: Parameters> Parameters for &P {
 
 impl<P: Parameters> private::Sealed for P {}
 
+#[allow(deprecated)]
 impl<P: Parameters> NetworkConstants for P {
     fn coin_type(&self) -> u32 {
-        self.network_type().coin_type()
+        self.constant_values().coin_type
     }
 
     fn hrp_sapling_extended_spending_key(&self) -> &'static str {
-        self.network_type().hrp_sapling_extended_spending_key()
+        self.constant_values().hrp_sapling_extended_spending_key
     }
 
     fn hrp_sapling_extended_full_viewing_key(&self) -> &'static str {
-        self.network_type().hrp_sapling_extended_full_viewing_key()
+        self.constant_values().hrp_sapling_extended_full_viewing_key
     }
 
     fn hrp_sapling_payment_address(&self) -> &'static str {
-        self.network_type().hrp_sapling_payment_address()
+        self.constant_values().hrp_sapling_payment_address
     }
 
     fn b58_sprout_address_prefix(&self) -> [u8; 2] {
-        self.network_type().b58_sprout_address_prefix()
+        self.constant_values().b58_sprout_address_prefix
     }
 
     fn b58_pubkey_address_prefix(&self) -> [u8; 2] {
-        self.network_type().b58_pubkey_address_prefix()
+        self.constant_values().b58_pubkey_address_prefix
     }
 
     fn b58_secret_key_prefix(&self) -> [u8; 1] {
-        self.network_type().b58_secret_key_prefix()
+        self.constant_values().b58_secret_key_prefix
     }
 
     fn b58_script_address_prefix(&self) -> [u8; 2] {
-        self.network_type().b58_script_address_prefix()
+        self.constant_values().b58_script_address_prefix
     }
 
     fn hrp_tex_address(&self) -> &'static str {
-        self.network_type().hrp_tex_address()
+        self.constant_values().hrp_tex_address
     }
 
     fn hrp_unified_address(&self) -> &'static str {
-        self.network_type().hrp_unified_address()
+        self.constant_values().hrp_unified_address
     }
 
     fn hrp_unified_fvk(&self) -> &'static str {
-        self.network_type().hrp_unified_fvk()
+        self.constant_values().hrp_unified_fvk
     }
 
     fn hrp_unified_ivk(&self) -> &'static str {
-        self.network_type().hrp_unified_ivk()
+        self.constant_values().hrp_unified_ivk
     }
 }
 
@@ -490,38 +578,23 @@ impl Parameters for MainNetwork {
 
     fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
         match nu {
-            // Zecnero: the Genesis upgrade of Zecnero specification section 6 activates at
-            // height 1 and incorporates Overwinter through NU6. Nothing after NU6 applies, so
-            // those upgrades never activate.
-            NetworkUpgrade::Overwinter => Some(BlockHeight(1)),
-            NetworkUpgrade::Sapling => Some(BlockHeight(1)),
-            NetworkUpgrade::Blossom => Some(BlockHeight(1)),
-            NetworkUpgrade::Heartwood => Some(BlockHeight(1)),
-            NetworkUpgrade::Canopy => Some(BlockHeight(1)),
-            NetworkUpgrade::Nu5 => Some(BlockHeight(1)),
-            NetworkUpgrade::Nu6 => Some(BlockHeight(1)),
-            // Zecnero: NU1 (the `Nu6_2` variant) is Mainnet's only upgrade, from height 1, as in
-            // zebra-chain's `MAINNET_ACTIVATION_HEIGHTS` (docs/plans/nu-upgrade.md). `Nu6_1`
-            // falls forward to it. NU2 (the `Nu6_3` variant) is also active from height 1, and
-            // is the upgrade in effect there (Zecnero specification section 6).
-            NetworkUpgrade::Nu6_1 => Some(BlockHeight(1)),
-            NetworkUpgrade::Nu6_2 => Some(BlockHeight(1)),
-            NetworkUpgrade::Nu6_3 => Some(BlockHeight(1)),
-            #[cfg(zcash_unstable = "nu7")]
-            NetworkUpgrade::Nu7 => None,
+            NetworkUpgrade::Overwinter => Some(BlockHeight(347_500)),
+            NetworkUpgrade::Sapling => Some(BlockHeight(419_200)),
+            NetworkUpgrade::Blossom => Some(BlockHeight(653_600)),
+            NetworkUpgrade::Heartwood => Some(BlockHeight(903_000)),
+            NetworkUpgrade::Canopy => Some(BlockHeight(1_046_400)),
+            NetworkUpgrade::Nu5 => Some(BlockHeight(1_687_104)),
+            NetworkUpgrade::Nu6 => Some(BlockHeight(2_726_400)),
+            NetworkUpgrade::Nu6_1 => Some(BlockHeight(3_146_400)),
+            NetworkUpgrade::Nu6_2 => Some(BlockHeight(3_364_600)),
+            NetworkUpgrade::Nu6_3 => Some(BlockHeight(3_428_143)),
+            NetworkUpgrade::Nu7 => Some(BlockHeight(3_543_405)),
+            NetworkUpgrade::Nu8 => Some(BlockHeight(3_685_000)),
+            #[cfg(zcash_unstable = "nutachyon")]
+            NetworkUpgrade::NuTachyon => None,
         }
     }
 }
-
-/// Zecnero: the Testnet NU1 activation height, reached at 2026-10-09 02:41:05 UTC. A copy of
-/// zebra-chain's `parameters::constants::activation_heights::testnet::NU1` (checked equal by a
-/// zebra-chain test).
-pub const ZECNERO_TESTNET_NU1_HEIGHT: u32 = 16_529;
-
-/// Zecnero: the Testnet NU2 activation height, set from the Testnet tip at the NU2 freeze. A copy
-/// of zebra-chain's `parameters::constants::activation_heights::testnet::NU2` (checked equal by a
-/// zebra-chain test).
-pub const ZECNERO_TESTNET_NU2_HEIGHT: u32 = 52_063;
 
 /// Marker struct for the test network.
 #[derive(PartialEq, Eq, Copy, Clone, Debug)]
@@ -540,27 +613,20 @@ impl Parameters for TestNetwork {
 
     fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
         match nu {
-            // Zecnero: the Genesis upgrade of Zecnero specification section 6 activates at
-            // height 1 and incorporates Overwinter through NU6. Nothing after NU6 applies, so
-            // those upgrades never activate.
-            NetworkUpgrade::Overwinter => Some(BlockHeight(1)),
-            NetworkUpgrade::Sapling => Some(BlockHeight(1)),
-            NetworkUpgrade::Blossom => Some(BlockHeight(1)),
-            NetworkUpgrade::Heartwood => Some(BlockHeight(1)),
-            NetworkUpgrade::Canopy => Some(BlockHeight(1)),
-            NetworkUpgrade::Nu5 => Some(BlockHeight(1)),
-            NetworkUpgrade::Nu6 => Some(BlockHeight(1)),
-            // Zecnero: NU1 (the `Nu6_2` variant) activates on Testnet at
-            // `ZECNERO_TESTNET_NU1_HEIGHT`, the copy of zebra-chain's
-            // `activation_heights::testnet::NU1` (docs/plans/nu-upgrade.md). `Nu6_1` falls
-            // forward to it.
-            NetworkUpgrade::Nu6_1 => Some(BlockHeight(ZECNERO_TESTNET_NU1_HEIGHT)),
-            NetworkUpgrade::Nu6_2 => Some(BlockHeight(ZECNERO_TESTNET_NU1_HEIGHT)),
-            // Zecnero: NU2 (the `Nu6_3` variant) activates at `ZECNERO_TESTNET_NU2_HEIGHT`
-            // (Zecnero specification section 6).
-            NetworkUpgrade::Nu6_3 => Some(BlockHeight(ZECNERO_TESTNET_NU2_HEIGHT)),
-            #[cfg(zcash_unstable = "nu7")]
-            NetworkUpgrade::Nu7 => None,
+            NetworkUpgrade::Overwinter => Some(BlockHeight(207_500)),
+            NetworkUpgrade::Sapling => Some(BlockHeight(280_000)),
+            NetworkUpgrade::Blossom => Some(BlockHeight(584_000)),
+            NetworkUpgrade::Heartwood => Some(BlockHeight(903_800)),
+            NetworkUpgrade::Canopy => Some(BlockHeight(1_028_500)),
+            NetworkUpgrade::Nu5 => Some(BlockHeight(1_842_420)),
+            NetworkUpgrade::Nu6 => Some(BlockHeight(2_976_000)),
+            NetworkUpgrade::Nu6_1 => Some(BlockHeight(3_536_500)),
+            NetworkUpgrade::Nu6_2 => Some(BlockHeight(4_052_000)),
+            NetworkUpgrade::Nu6_3 => Some(BlockHeight(4_134_000)),
+            NetworkUpgrade::Nu7 => Some(BlockHeight(4_465_026)),
+            NetworkUpgrade::Nu8 => Some(BlockHeight(4_726_000)),
+            #[cfg(zcash_unstable = "nutachyon")]
+            NetworkUpgrade::NuTachyon => None,
         }
     }
 }
@@ -637,11 +703,15 @@ pub enum NetworkUpgrade {
     Nu6_2,
     /// The Ironwood / NU6.3 network upgrade.
     Nu6_3,
-    /// The [Nu7 (proposed)] network upgrade.
+    /// The [Nu7] network upgrade.
     ///
-    /// [Nu7 (proposed)]: https://z.cash/upgrade/nu7/
-    #[cfg(zcash_unstable = "nu7")]
+    /// [Nu7]: https://z.cash/upgrade/nu7/
     Nu7,
+    /// The NU8 network upgrade.
+    Nu8,
+    /// The NuTachyon network upgrade.
+    #[cfg(zcash_unstable = "nutachyon")]
+    NuTachyon,
 }
 
 #[cfg(feature = "std")]
@@ -660,8 +730,10 @@ impl fmt::Display for NetworkUpgrade {
             NetworkUpgrade::Nu6_1 => write!(f, "Nu6.1"),
             NetworkUpgrade::Nu6_2 => write!(f, "Nu6.2"),
             NetworkUpgrade::Nu6_3 => write!(f, "Nu6.3"),
-            #[cfg(zcash_unstable = "nu7")]
             NetworkUpgrade::Nu7 => write!(f, "Nu7"),
+            NetworkUpgrade::Nu8 => write!(f, "Nu8"),
+            #[cfg(zcash_unstable = "nutachyon")]
+            NetworkUpgrade::NuTachyon => write!(f, "NuTachyon"),
         }
     }
 }
@@ -682,17 +754,19 @@ impl NetworkUpgrade {
             NetworkUpgrade::Nu6_1 => BranchId::Nu6_1,
             NetworkUpgrade::Nu6_2 => BranchId::Nu6_2,
             NetworkUpgrade::Nu6_3 => BranchId::Nu6_3,
-            #[cfg(zcash_unstable = "nu7")]
             NetworkUpgrade::Nu7 => BranchId::Nu7,
+            NetworkUpgrade::Nu8 => BranchId::Nu8,
+            #[cfg(zcash_unstable = "nutachyon")]
+            NetworkUpgrade::NuTachyon => BranchId::NuTachyon,
         }
     }
 }
 
-/// The network upgrades on the Zcash chain in order of activation.
+/// The network upgrades on the Zcash chain, in order of activation.
 ///
-/// This order corresponds to the activation heights, but because Rust enums are
-/// full-fledged algebraic data types, we need to define it manually.
-const UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
+/// Every network activates its upgrades in this order, as the
+/// [activation order](Parameters#activation-order) of [`Parameters`] requires.
+pub const UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     NetworkUpgrade::Overwinter,
     NetworkUpgrade::Sapling,
     NetworkUpgrade::Blossom,
@@ -703,8 +777,10 @@ const UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     NetworkUpgrade::Nu6_1,
     NetworkUpgrade::Nu6_2,
     NetworkUpgrade::Nu6_3,
-    #[cfg(zcash_unstable = "nu7")]
     NetworkUpgrade::Nu7,
+    NetworkUpgrade::Nu8,
+    #[cfg(zcash_unstable = "nutachyon")]
+    NetworkUpgrade::NuTachyon,
 ];
 
 /// The "grace period" defined in [ZIP 212].
@@ -720,6 +796,178 @@ pub const ZIP212_GRACE_PERIOD: u32 = 32256;
 ///
 /// [txnconsensus]: https://zips.z.cash/protocol/protocol.pdf#txnconsensus
 pub const COINBASE_MATURITY_BLOCKS: u32 = 100;
+
+/// The target spacing between consecutive blocks before Blossom activation, as defined by
+/// [ZIP 208].
+///
+/// [ZIP 208]: https://zips.z.cash/zip-0208
+pub const PRE_BLOSSOM_POW_TARGET_SPACING: Duration = Duration::from_secs(150);
+
+/// The target spacing between consecutive blocks from Blossom activation until NU7 activation,
+/// as defined by [ZIP 208].
+///
+/// [ZIP 208]: https://zips.z.cash/zip-0208
+pub const POST_BLOSSOM_POW_TARGET_SPACING: Duration = Duration::from_secs(75);
+
+/// The target spacing between consecutive blocks from NU7 activation, as defined by [ZIP 218].
+///
+/// [ZIP 218]: https://zips.z.cash/zip-0218
+pub const POST_NU7_POW_TARGET_SPACING: Duration = Duration::from_secs(25);
+
+/// A change of the target block spacing at the activation of a network upgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PowTargetSpacingChange {
+    /// The network upgrade whose activation changes the spacing.
+    pub(crate) upgrade: NetworkUpgrade,
+    /// The target spacing of every block from the change onward, until the next change.
+    pub(crate) spacing: Duration,
+}
+
+/// The changes of the target block spacing defined by [ZIP 208] and [ZIP 218], in the activation
+/// order of their upgrades.
+///
+/// The spacing before the first change is [`PRE_BLOSSOM_POW_TARGET_SPACING`]. Each change takes
+/// effect at the activation height of its upgrade. This list is the only definition of the
+/// per-height target spacing: [`pow_target_spacing`], [`target_time_between`] and
+/// [`crate::zip318::BlockSpacing`] all derive from it.
+///
+/// [ZIP 208]: https://zips.z.cash/zip-0208
+/// [ZIP 218]: https://zips.z.cash/zip-0218
+pub(crate) const POW_TARGET_SPACING_CHANGES: [PowTargetSpacingChange; 2] = [
+    PowTargetSpacingChange {
+        upgrade: NetworkUpgrade::Blossom,
+        spacing: POST_BLOSSOM_POW_TARGET_SPACING,
+    },
+    PowTargetSpacingChange {
+        upgrade: NetworkUpgrade::Nu7,
+        spacing: POST_NU7_POW_TARGET_SPACING,
+    },
+];
+
+/// Returns whether the upgrades of `changes` are distinct and listed in the order of
+/// [`UPGRADES_IN_ORDER`].
+pub(crate) const fn spacing_changes_are_in_activation_order(
+    changes: &[PowTargetSpacingChange],
+) -> bool {
+    // The first position in `UPGRADES_IN_ORDER` at which the upgrade of the next change may lie.
+    let mut earliest_position = 0;
+    let mut i = 0;
+    while i < changes.len() {
+        while earliest_position < UPGRADES_IN_ORDER.len()
+            && UPGRADES_IN_ORDER[earliest_position] as u8 != changes[i].upgrade as u8
+        {
+            earliest_position += 1;
+        }
+        if earliest_position == UPGRADES_IN_ORDER.len() {
+            return false;
+        }
+        earliest_position += 1;
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(
+    spacing_changes_are_in_activation_order(&POW_TARGET_SPACING_CHANGES),
+    "the target spacing changes must be listed in the activation order of their upgrades"
+);
+
+/// Returns, for each of `changes` whose upgrade activates on the network `params` describe, the
+/// activation height of that upgrade and the spacing the change sets, in order.
+///
+/// `changes` must list its upgrades in the order of [`UPGRADES_IN_ORDER`]. The heights returned
+/// are then non-decreasing, by the [activation order](Parameters#activation-order) that
+/// [`Parameters`] requires.
+pub(crate) fn pow_target_spacing_schedule<'a, P: Parameters>(
+    params: &'a P,
+    changes: &'a [PowTargetSpacingChange],
+) -> impl Iterator<Item = (BlockHeight, Duration)> + 'a {
+    changes.iter().map_while(move |change| {
+        params
+            .activation_height(change.upgrade)
+            .map(|activation| (activation, change.spacing))
+    })
+}
+
+/// Returns the sum of the target spacings of the heights in `[start, end)`.
+///
+/// `base` is the spacing of every height before the first entry of `schedule`, and each entry of
+/// `schedule` gives the first height of a run and the spacing of every height in it, with
+/// non-decreasing heights. Heights are `u64` so that `end` may lie one past `u32::MAX`. Returns
+/// [`Duration::ZERO`] if `end <= start`.
+pub(crate) fn sum_of_spacings(
+    base: Duration,
+    schedule: impl Iterator<Item = (BlockHeight, Duration)>,
+    start: u64,
+    end: u64,
+) -> Duration {
+    let (run_start, spacing, total_secs) = schedule
+        .map(|(height, spacing)| (u64::from(height), spacing))
+        .take_while(|(height, _)| *height < end)
+        .fold(
+            (start, base, 0u64),
+            |(run_start, spacing, total_secs), (height, next_spacing)| {
+                let run_secs = height.saturating_sub(run_start) * spacing.as_secs();
+                (run_start.max(height), next_spacing, total_secs + run_secs)
+            },
+        );
+    Duration::from_secs(total_secs + end.saturating_sub(run_start) * spacing.as_secs())
+}
+
+/// Returns the target spacing between the block at `height` and its parent, as defined by
+/// [ZIP 208] and [ZIP 218].
+///
+/// This is [`PRE_BLOSSOM_POW_TARGET_SPACING`] if Blossom is not active at `height`,
+/// [`POST_BLOSSOM_POW_TARGET_SPACING`] if Blossom is active and NU7 is not, and
+/// [`POST_NU7_POW_TARGET_SPACING`] if NU7 is active.
+///
+/// [ZIP 208]: https://zips.z.cash/zip-0208
+/// [ZIP 218]: https://zips.z.cash/zip-0218
+pub fn pow_target_spacing<P: Parameters>(params: &P, height: BlockHeight) -> Duration {
+    pow_target_spacing_with(&POW_TARGET_SPACING_CHANGES, params, height)
+}
+
+/// Returns the target spacing at `height` under the spacing changes `changes`; see
+/// [`pow_target_spacing`].
+pub(crate) fn pow_target_spacing_with<P: Parameters>(
+    changes: &[PowTargetSpacingChange],
+    params: &P,
+    height: BlockHeight,
+) -> Duration {
+    pow_target_spacing_schedule(params, changes)
+        .take_while(|(start, _)| *start <= height)
+        .last()
+        .map_or(PRE_BLOSSOM_POW_TARGET_SPACING, |(_, spacing)| spacing)
+}
+
+/// Returns the target time from the block at height `from` to the block at height `to`.
+///
+/// This is the sum of [`pow_target_spacing`] over the heights in `(from, to]`: the block at each
+/// height is targeted to follow its parent by the spacing at that height. Returns
+/// [`Duration::ZERO`] if `to <= from`.
+pub fn target_time_between<P: Parameters>(
+    params: &P,
+    from: BlockHeight,
+    to: BlockHeight,
+) -> Duration {
+    target_time_between_with(&POW_TARGET_SPACING_CHANGES, params, from, to)
+}
+
+/// Returns the target time from `from` to `to` under the spacing changes `changes`; see
+/// [`target_time_between`].
+pub(crate) fn target_time_between_with<P: Parameters>(
+    changes: &[PowTargetSpacingChange],
+    params: &P,
+    from: BlockHeight,
+    to: BlockHeight,
+) -> Duration {
+    sum_of_spacings(
+        PRE_BLOSSOM_POW_TARGET_SPACING,
+        pow_target_spacing_schedule(params, changes),
+        u64::from(from) + 1,
+        u64::from(to) + 1,
+    )
+}
 
 /// A globally-unique identifier for a set of consensus rules within the Zcash chain.
 ///
@@ -759,8 +1007,29 @@ pub enum BranchId {
     /// The consensus rules to be deployed by [`NetworkUpgrade::Nu6_3`].
     Nu6_3,
     /// The consensus rules to be deployed by [`NetworkUpgrade::Nu7`].
-    #[cfg(zcash_unstable = "nu7")]
+    ///
+    /// The consensus branch identifier is `0x77190AD9`.
     Nu7,
+    /// The consensus rules to be deployed by [`NetworkUpgrade::Nu8`].
+    ///
+    /// The consensus branch identifier is `0x42E13092`.
+    Nu8,
+    /// The consensus rules of the Zecnero (ZMR) Genesis upgrade (Qevranta).
+    ///
+    /// The consensus branch identifier is `0x01524D5A` - Zecnero's own, not a
+    /// Zcash identifier - so no Zcash chain accepts a transaction committed to it.
+    ZmrGenesis,
+    /// The consensus rules of the Zecnero NU1 upgrade (Qevranta).
+    ///
+    /// The consensus branch identifier is `0x02524D5A`.
+    ZmrNu1,
+    /// The consensus rules of the Zecnero NU2 upgrade (Qevranta).
+    ///
+    /// The consensus branch identifier is `0x03524D5A`.
+    ZmrNu2,
+    /// The consensus rules deployed by [`NetworkUpgrade::NuTachyon`].
+    #[cfg(zcash_unstable = "nutachyon")]
+    NuTachyon,
 }
 
 #[cfg(feature = "std")]
@@ -778,19 +1047,17 @@ impl TryFrom<u32> for BranchId {
             0xf5b9_230b => Ok(BranchId::Heartwood),
             0xe9ff_75a6 => Ok(BranchId::Canopy),
             0xc2d6_d0b4 => Ok(BranchId::Nu5),
-            // Zecnero: the Genesis upgrade of Zecnero specification section 6 carries branch
-            // identifier 0x01524D5A and is implemented as Nu6. Zcash's 0xc8e71055 is not
-            // accepted, so a Zcash transaction cannot be replayed onto a Zecnero chain.
-            0x0152_4d5a => Ok(BranchId::Nu6),
+            0xc8e7_1055 => Ok(BranchId::Nu6),
             0x4dec_4df0 => Ok(BranchId::Nu6_1),
-            // Zecnero: NU1, implemented as Nu6_2, carries branch identifier 0x02524D5A
-            // (docs/plans/nu-upgrade.md). Zcash's NU6.2 id 0x5437f330 is not accepted.
-            0x0252_4d5a => Ok(BranchId::Nu6_2),
-            // Zecnero: NU2, implemented as Nu6_3, carries branch identifier 0x03524D5A
-            // (Zecnero specification section 6). Zcash's NU6.3 id 0x37a5165b is not accepted.
-            0x0352_4d5a => Ok(BranchId::Nu6_3),
-            #[cfg(zcash_unstable = "nu7")]
-            0xffff_ffff => Ok(BranchId::Nu7),
+            0x5437_f330 => Ok(BranchId::Nu6_2),
+            0x37a5_165b => Ok(BranchId::Nu6_3),
+            0x7719_0ad9 => Ok(BranchId::Nu7),
+            0x42e1_3092 => Ok(BranchId::Nu8),
+            0x0152_4d5a => Ok(BranchId::ZmrGenesis),
+            0x0252_4d5a => Ok(BranchId::ZmrNu1),
+            0x0352_4d5a => Ok(BranchId::ZmrNu2),
+            #[cfg(zcash_unstable = "nutachyon")]
+            0xffff_fffc => Ok(BranchId::NuTachyon),
             _ => Err("Unknown consensus branch ID"),
         }
     }
@@ -806,13 +1073,17 @@ impl From<BranchId> for u32 {
             BranchId::Heartwood => 0xf5b9_230b,
             BranchId::Canopy => 0xe9ff_75a6,
             BranchId::Nu5 => 0xc2d6_d0b4,
-            // Zecnero: see the note in `TryFrom<u32>`.
-            BranchId::Nu6 => 0x0152_4d5a,
+            BranchId::Nu6 => 0xc8e7_1055,
             BranchId::Nu6_1 => 0x4dec_4df0,
-            BranchId::Nu6_2 => 0x0252_4d5a,
-            BranchId::Nu6_3 => 0x0352_4d5a,
-            #[cfg(zcash_unstable = "nu7")]
-            BranchId::Nu7 => 0xffff_ffff,
+            BranchId::Nu6_2 => 0x5437_f330,
+            BranchId::Nu6_3 => 0x37a5_165b,
+            BranchId::Nu7 => 0x7719_0ad9,
+            BranchId::Nu8 => 0x42e1_3092,
+            BranchId::ZmrGenesis => 0x0152_4d5a,
+            BranchId::ZmrNu1 => 0x0252_4d5a,
+            BranchId::ZmrNu2 => 0x0352_4d5a,
+            #[cfg(zcash_unstable = "nutachyon")]
+            BranchId::NuTachyon => 0xffff_fffc,
         }
     }
 }
@@ -850,8 +1121,12 @@ impl BranchId {
             BranchId::Nu6_1 => NetworkUpgrade::Nu6_1,
             BranchId::Nu6_2 => NetworkUpgrade::Nu6_2,
             BranchId::Nu6_3 => NetworkUpgrade::Nu6_3,
-            #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7 => NetworkUpgrade::Nu7,
+            BranchId::Nu8 => NetworkUpgrade::Nu8,
+            // Qevranta: Zecnero's upgrades are not Zcash network upgrades.
+            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => return None,
+            #[cfg(zcash_unstable = "nutachyon")]
+            BranchId::NuTachyon => NetworkUpgrade::NuTachyon,
         })
     }
 
@@ -879,55 +1154,48 @@ impl BranchId {
         &self,
         params: &P,
     ) -> Option<(BlockHeight, Option<BlockHeight>)> {
-        match self {
-            BranchId::Sprout => params
-                .activation_height(NetworkUpgrade::Overwinter)
-                .map(|upper| (BlockHeight(0), Some(upper))),
-            BranchId::Overwinter => params
-                .activation_height(NetworkUpgrade::Overwinter)
-                .map(|lower| (lower, params.activation_height(NetworkUpgrade::Sapling))),
-            BranchId::Sapling => params
-                .activation_height(NetworkUpgrade::Sapling)
-                .map(|lower| (lower, params.activation_height(NetworkUpgrade::Blossom))),
-            BranchId::Blossom => params
-                .activation_height(NetworkUpgrade::Blossom)
-                .map(|lower| (lower, params.activation_height(NetworkUpgrade::Heartwood))),
-            BranchId::Heartwood => params
-                .activation_height(NetworkUpgrade::Heartwood)
-                .map(|lower| (lower, params.activation_height(NetworkUpgrade::Canopy))),
-            BranchId::Canopy => params
-                .activation_height(NetworkUpgrade::Canopy)
-                .map(|lower| (lower, params.activation_height(NetworkUpgrade::Nu5))),
-            BranchId::Nu5 => params
-                .activation_height(NetworkUpgrade::Nu5)
-                .map(|lower| (lower, params.activation_height(NetworkUpgrade::Nu6))),
-            BranchId::Nu6 => params
-                .activation_height(NetworkUpgrade::Nu6)
-                .map(|lower| (lower, params.activation_height(NetworkUpgrade::Nu6_1))),
-            BranchId::Nu6_1 => params
-                .activation_height(NetworkUpgrade::Nu6_1)
-                .map(|lower| (lower, params.activation_height(NetworkUpgrade::Nu6_2))),
-            BranchId::Nu6_2 => params
-                .activation_height(NetworkUpgrade::Nu6_2)
-                .map(|lower| (lower, params.activation_height(NetworkUpgrade::Nu6_3))),
-            BranchId::Nu6_3 => params
-                .activation_height(NetworkUpgrade::Nu6_3)
-                .map(|lower| {
-                    #[cfg(zcash_unstable = "nu7")]
-                    let upper = params.activation_height(NetworkUpgrade::Nu7);
-                    #[cfg(not(zcash_unstable = "nu7"))]
-                    let upper = None;
-                    (lower, upper)
-                }),
-            #[cfg(zcash_unstable = "nu7")]
-            BranchId::Nu7 => params
-                .activation_height(NetworkUpgrade::Nu7)
-                .map(|lower| (lower, None)),
+        let mut later = UPGRADES_IN_ORDER.iter().copied();
+        let lower = if *self == BranchId::Sprout {
+            BlockHeight(0)
+        } else {
+            let upgrade = later.find(|upgrade| upgrade.branch_id() == *self)?;
+            params.activation_height(upgrade)?
+        };
+        let upper = later
+            .filter_map(|upgrade| params.activation_height(upgrade))
+            .min();
+        if upper.is_some_and(|upper| upper <= lower) {
+            None
+        } else {
+            Some((lower, upper))
         }
     }
 
     pub fn sprout_uses_groth_proofs(&self) -> bool {
         !matches!(self, BranchId::Sprout | BranchId::Overwinter)
+    }
+
+    /// Returns whether V7 transactions are valid under this branch's consensus rules.
+    pub fn supports_v7_transactions(&self) -> bool {
+        match self {
+            BranchId::Sprout
+            | BranchId::Overwinter
+            | BranchId::Sapling
+            | BranchId::Blossom
+            | BranchId::Heartwood
+            | BranchId::Canopy
+            | BranchId::Nu5
+            | BranchId::Nu6
+            | BranchId::Nu6_1
+            | BranchId::Nu6_2
+            | BranchId::Nu6_3
+            | BranchId::Nu7 => false,
+            BranchId::Nu8 => true,
+            // Qevranta: Zecnero never adopts the Zcash v7 format.
+            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => false,
+            #[cfg(zcash_unstable = "nutachyon")]
+            BranchId::NuTachyon => true,
+        }
     }
 
     // Returns `true` for consensus branches that support the Sprout protocol, `false` otherwise..
@@ -937,8 +1205,12 @@ impl BranchId {
             Sprout | Overwinter | Sapling | Blossom | Heartwood | Canopy | Nu5 | Nu6 | Nu6_1
             | Nu6_2 => true,
             BranchId::Nu6_3 => true,
-            #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7 => false,
+            BranchId::Nu8 => false,
+            // Qevranta: Zecnero removed Sprout at Genesis.
+            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => false,
+            #[cfg(zcash_unstable = "nutachyon")]
+            BranchId::NuTachyon => false,
         }
     }
 
@@ -949,8 +1221,12 @@ impl BranchId {
             Sprout | Overwinter => false,
             Sapling | Blossom | Heartwood | Canopy | Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
             BranchId::Nu6_3 => true,
-            #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7 => true,
+            BranchId::Nu8 => true,
+            // Qevranta: Zecnero carries Sapling from Genesis (height 1).
+            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => true,
+            #[cfg(zcash_unstable = "nutachyon")]
+            BranchId::NuTachyon => true,
         }
     }
 
@@ -961,8 +1237,12 @@ impl BranchId {
             Sprout | Overwinter | Sapling | Blossom | Heartwood | Canopy => false,
             Nu5 | Nu6 | Nu6_1 | Nu6_2 => true,
             BranchId::Nu6_3 => true,
-            #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7 => true,
+            BranchId::Nu8 => true,
+            // Qevranta: Zecnero carries Orchard from Genesis (height 1).
+            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => true,
+            #[cfg(zcash_unstable = "nutachyon")]
+            BranchId::NuTachyon => true,
         }
     }
 
@@ -973,27 +1253,15 @@ impl BranchId {
         use BranchId::*;
         match self {
             Sprout | Overwinter | Sapling | Blossom | Heartwood | Canopy => None,
-            // Zecnero: `Nu6` is the Genesis upgrade of specification section 6, which adopts the
-            // anchored-base Action circuit of NU6.2 from height 1 (section 6.1), so a Zecnero
-            // Orchard bundle is proved and verified under the fixed circuit. Zcash has
-            // `InsecureV1` here, for the NU5..NU6.2 history Zecnero does not have. A wallet that
-            // read `InsecureV1` would prove every Orchard spend under the one circuit the node
-            // refuses; see `zebra_consensus::primitives::halo2::orchard_v5_verifier_for`.
-            //
-            // `Nu6_2` is Zecnero's NU1 (docs/plans/nu-upgrade.md): the same circuit. `Nu6_1` is
-            // never the current upgrade on a Zecnero network, and is mapped to the fixed circuit
-            // too, so that the insecure circuit is not reachable on any Zecnero network. Only
-            // `Nu5`, Zcash history Zecnero does not have, keeps `InsecureV1`.
-            //
-            // `Nu6_3` is Zecnero's NU2 (Zecnero specification section 6), which changes the proof
-            // of work and adopts none of Zcash's NU6.3 (Ironwood) rules: the same fixed circuit,
-            // and no Ironwood pool (`V3` is the revision that has one).
-            Nu5 => Some(OrchardProtocolRevision::InsecureV1),
-            Nu6 | Nu6_1 => Some(OrchardProtocolRevision::V2),
+            Nu5 | Nu6 | Nu6_1 => Some(OrchardProtocolRevision::InsecureV1),
             Nu6_2 => Some(OrchardProtocolRevision::V2),
-            Nu6_3 => Some(OrchardProtocolRevision::V2),
-            #[cfg(zcash_unstable = "nu7")]
+            Nu6_3 => Some(OrchardProtocolRevision::V3),
             Nu7 => Some(OrchardProtocolRevision::V3),
+            Nu8 => Some(OrchardProtocolRevision::V3),
+            // Qevranta: every Zecnero branch runs the post-NU6.2 fixed circuit.
+            ZmrGenesis | ZmrNu1 | ZmrNu2 => Some(OrchardProtocolRevision::V2),
+            #[cfg(zcash_unstable = "nutachyon")]
+            NuTachyon => Some(OrchardProtocolRevision::V3),
         }
     }
 }
@@ -1026,7 +1294,16 @@ pub mod testing {
     use proptest::sample::select;
     use proptest::strategy::{Just, Strategy};
 
-    use super::{BlockHeight, BranchId, Parameters};
+    use super::{BlockHeight, BranchId, NetworkType, Parameters};
+
+    /// An arbitrary [`NetworkType`].
+    pub fn arb_network_type() -> impl Strategy<Value = NetworkType> {
+        select(vec![
+            NetworkType::Main,
+            NetworkType::Test,
+            NetworkType::Regtest,
+        ])
+    }
 
     pub fn arb_branch_id() -> impl Strategy<Value = BranchId> {
         select(vec![
@@ -1041,8 +1318,13 @@ pub mod testing {
             BranchId::Nu6_1,
             BranchId::Nu6_2,
             BranchId::Nu6_3,
-            #[cfg(zcash_unstable = "nu7")]
             BranchId::Nu7,
+            BranchId::Nu8,
+            BranchId::ZmrGenesis,
+            BranchId::ZmrNu1,
+            BranchId::ZmrNu2,
+            #[cfg(zcash_unstable = "nutachyon")]
+            BranchId::NuTachyon,
         ])
     }
 
@@ -1085,24 +1367,146 @@ pub mod testing {
 }
 
 #[cfg(test)]
+mod spacing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         BlockHeight, BranchId, MAIN_NETWORK, NetworkUpgrade, Parameters, TEST_NETWORK,
-        UPGRADES_IN_ORDER, ZECNERO_TESTNET_NU1_HEIGHT, ZECNERO_TESTNET_NU2_HEIGHT,
+        UPGRADES_IN_ORDER, default_tx_expiry_delta,
     };
 
     #[test]
-    fn nu_ordering() {
+    fn v7_transaction_support_covers_every_branch() {
+        for branch in core::iter::once(BranchId::Sprout)
+            .chain(UPGRADES_IN_ORDER.iter().map(|upgrade| upgrade.branch_id()))
+        {
+            let expected = match branch {
+                BranchId::Sprout
+                | BranchId::Overwinter
+                | BranchId::Sapling
+                | BranchId::Blossom
+                | BranchId::Heartwood
+                | BranchId::Canopy
+                | BranchId::Nu5
+                | BranchId::Nu6
+                | BranchId::Nu6_1
+                | BranchId::Nu6_2
+                | BranchId::Nu6_3
+                | BranchId::Nu7 => false,
+                BranchId::Nu8 => true,
+                BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => false,
+                #[cfg(zcash_unstable = "nutachyon")]
+                BranchId::NuTachyon => true,
+            };
+            assert_eq!(branch.supports_v7_transactions(), expected, "{branch:?}");
+        }
+    }
+
+    /// Each consensus branch gets the default expiry delta that [ZIP 203] or [ZIP 218] specifies
+    /// for it.
+    ///
+    /// [ZIP 203]: https://zips.z.cash/zip-0203
+    /// [ZIP 218]: https://zips.z.cash/zip-0218#default-expiry-delta
+    #[test]
+    fn each_branch_gets_the_expiry_delta_that_its_zip_specifies() {
+        let expected = [
+            (BranchId::Sprout, 20),
+            (BranchId::Overwinter, 20),
+            (BranchId::Sapling, 20),
+            (BranchId::Blossom, 40),
+            (BranchId::Heartwood, 40),
+            (BranchId::Canopy, 40),
+            (BranchId::Nu5, 40),
+            (BranchId::Nu6, 40),
+            (BranchId::Nu6_1, 40),
+            (BranchId::Nu6_2, 40),
+            (BranchId::Nu6_3, 40),
+            (BranchId::Nu7, 120),
+            (BranchId::Nu8, super::NU7_DEFAULT_TX_EXPIRY_DELTA),
+            #[cfg(zcash_unstable = "nutachyon")]
+            (BranchId::NuTachyon, 120),
+        ];
+        for (branch, delta) in expected {
+            assert_eq!(default_tx_expiry_delta(branch), delta, "{branch:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "local-consensus")]
+    fn local_epoch_bounds_match_branch_selection() {
+        use crate::local_consensus::LocalNetwork;
+        /// The height at which every network upgrade through NU6.2 activates.
+        const NU6_2: BlockHeight = BlockHeight(5);
+        /// The height at which NU7 activates, where it does.
+        const NU7: BlockHeight = BlockHeight(20);
+        /// The height at which NU8 activates, where it does.
+        const NU8: BlockHeight = BlockHeight(25);
+        /// The height at which NuTachyon activates, where it does.
+        #[cfg(zcash_unstable = "nutachyon")]
+        const NU_TACHYON: BlockHeight = BlockHeight(35);
+        let activation_steps: [&[(NetworkUpgrade, BlockHeight)]; 4] = [
+            // NU6.3 activates with NU6.2, so the NU6.2 epoch is empty.
+            &[
+                (NetworkUpgrade::Nu6_2, NU6_2),
+                (NetworkUpgrade::Nu6_3, NU6_2),
+                (NetworkUpgrade::Nu7, NU7),
+                (NetworkUpgrade::Nu8, NU8),
+                #[cfg(zcash_unstable = "nutachyon")]
+                (NetworkUpgrade::NuTachyon, NU_TACHYON),
+            ],
+            // Every epoch from NU6.2 on is non-empty.
+            &[
+                (NetworkUpgrade::Nu6_2, NU6_2),
+                (NetworkUpgrade::Nu6_3, BlockHeight(10)),
+                (NetworkUpgrade::Nu7, NU7),
+                (NetworkUpgrade::Nu8, NU8),
+                #[cfg(zcash_unstable = "nutachyon")]
+                (NetworkUpgrade::NuTachyon, NU_TACHYON),
+            ],
+            // NU6.3 activates with NU7, so the NU6.3 epoch is empty.
+            &[
+                (NetworkUpgrade::Nu6_2, NU6_2),
+                (NetworkUpgrade::Nu7, NU7),
+                (NetworkUpgrade::Nu8, NU8),
+                #[cfg(zcash_unstable = "nutachyon")]
+                (NetworkUpgrade::NuTachyon, NU_TACHYON),
+            ],
+            // No upgrade after NU6.2 activates.
+            &[(NetworkUpgrade::Nu6_2, NU6_2)],
+        ];
+        for steps in activation_steps {
+            let network = LocalNetwork::new(steps).expect("the steps are in activation order");
+            for branch in core::iter::once(BranchId::Sprout)
+                .chain(UPGRADES_IN_ORDER.iter().map(|upgrade| upgrade.branch_id()))
+            {
+                for height in (0..40).map(BlockHeight) {
+                    let contains = branch
+                        .height_bounds(&network)
+                        .is_some_and(|(lower, upper)| {
+                            height >= lower && upper.is_none_or(|upper| height < upper)
+                        });
+                    assert_eq!(
+                        contains,
+                        BranchId::for_height(&network, height) == branch,
+                        "branch {branch:?}, height {height:?}, network {network:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Checks that the activation heights of `params` increase strictly along
+    /// `UPGRADES_IN_ORDER`, and that no upgrade with a height follows one without.
+    fn assert_nu_ordering<P: Parameters>(params: &P) {
         for i in 1..UPGRADES_IN_ORDER.len() {
             let nu_a = UPGRADES_IN_ORDER[i - 1];
             let nu_b = UPGRADES_IN_ORDER[i];
             match (
-                MAIN_NETWORK.activation_height(nu_a),
-                MAIN_NETWORK.activation_height(nu_b),
+                params.activation_height(nu_a),
+                params.activation_height(nu_b),
             ) {
-                // Zecnero: every upgrade through NU6 activates at height 1, so equal heights
-                // are expected; only an upgrade that activates before its predecessor is wrong.
-                (Some(a), Some(b)) if a <= b => (),
+                (Some(a), Some(b)) if a < b => (),
                 (Some(_), None) => (),
                 (None, None) => (),
                 _ => panic!(
@@ -1114,41 +1518,79 @@ mod tests {
     }
 
     #[test]
+    fn nu_ordering() {
+        assert_nu_ordering(&MAIN_NETWORK);
+        assert_nu_ordering(&TEST_NETWORK);
+    }
+
+    /// Checks that `expected` is the NU8 activation height in `params`, that the height
+    /// below `expected` is in the NU7 consensus branch, and that `expected` is in the NU8
+    /// consensus branch.
+    fn assert_nu8_activation<P: Parameters>(params: &P, expected: BlockHeight) {
+        assert_eq!(
+            params.activation_height(NetworkUpgrade::Nu8),
+            Some(expected),
+        );
+        assert_eq!(BranchId::for_height(params, expected - 1), BranchId::Nu7);
+        assert_eq!(BranchId::for_height(params, expected), BranchId::Nu8);
+    }
+
+    /// The NU8 activation heights on Mainnet and Testnet are the heights that [ZIP 280]
+    /// specifies.
+    ///
+    /// [ZIP 280]: https://zips.z.cash/zip-0280
+    #[test]
+    fn nu8_activation_heights() {
+        assert_nu8_activation(&MAIN_NETWORK, BlockHeight(3_685_000));
+        assert_nu8_activation(&TEST_NETWORK, BlockHeight(4_726_000));
+    }
+
+    #[test]
     fn nu_is_active() {
-        // Zecnero: the Genesis upgrade activates at height 1 and incorporates Overwinter.
         assert!(!MAIN_NETWORK.is_nu_active(NetworkUpgrade::Overwinter, BlockHeight(0)));
-        assert!(MAIN_NETWORK.is_nu_active(NetworkUpgrade::Overwinter, BlockHeight(1)));
-
-        // Zecnero: Mainnet has every NU1 and NU2 rule from height 1, so NU1 (`Nu6_2`), the
-        // `Nu6_1` that falls forward to it, and NU2 (`Nu6_3`) are all active there (Zecnero
-        // specification section 6).
-        for nu in [
-            NetworkUpgrade::Nu6_1,
-            NetworkUpgrade::Nu6_2,
-            NetworkUpgrade::Nu6_3,
-        ] {
-            assert!(!MAIN_NETWORK.is_nu_active(nu, BlockHeight(0)), "{nu}");
-            assert!(MAIN_NETWORK.is_nu_active(nu, BlockHeight(1)), "{nu}");
-            assert!(MAIN_NETWORK.is_nu_active(nu, BlockHeight(u32::MAX)), "{nu}");
-        }
-
-        // Zecnero: the Testnet activates NU1 and NU2 at their own heights.
-        for (nu, height) in [
-            (NetworkUpgrade::Nu6_2, ZECNERO_TESTNET_NU1_HEIGHT),
-            (NetworkUpgrade::Nu6_3, ZECNERO_TESTNET_NU2_HEIGHT),
-        ] {
-            assert!(
-                !TEST_NETWORK.is_nu_active(nu, BlockHeight(height - 1)),
-                "{nu}"
-            );
-            assert!(TEST_NETWORK.is_nu_active(nu, BlockHeight(height)), "{nu}");
-        }
+        assert!(!MAIN_NETWORK.is_nu_active(NetworkUpgrade::Overwinter, BlockHeight(347_499)));
+        assert!(MAIN_NETWORK.is_nu_active(NetworkUpgrade::Overwinter, BlockHeight(347_500)));
     }
 
     #[test]
     fn branch_id_from_u32() {
         assert_eq!(BranchId::try_from(0), Ok(BranchId::Sprout));
+        #[cfg(zcash_unstable = "nutachyon")]
+        {
+            assert_eq!(BranchId::try_from(0xffff_fffc), Ok(BranchId::NuTachyon));
+            assert_eq!(u32::from(BranchId::NuTachyon), 0xffff_fffc);
+        }
         assert!(BranchId::try_from(1).is_err());
+    }
+
+    #[test]
+    fn nu7_branch_id_round_trip_and_retired_ids() {
+        /// The NU7 consensus branch identifier.
+        const NU7_BRANCH_ID: u32 = 0x7719_0ad9;
+        /// The identifier assigned to the earlier NU7 proposal.
+        const RETIRED_NU7_BRANCH_ID: u32 = 0x7719_0ad8;
+        /// The placeholder used before NU7 was assigned an identifier.
+        const NU7_PLACEHOLDER: u32 = 0xffff_ffff;
+
+        assert_eq!(BranchId::try_from(NU7_BRANCH_ID), Ok(BranchId::Nu7));
+        assert_eq!(u32::from(BranchId::Nu7), NU7_BRANCH_ID);
+        assert_eq!(
+            BranchId::try_from(u32::from(BranchId::Nu7)),
+            Ok(BranchId::Nu7),
+        );
+        assert!(BranchId::try_from(RETIRED_NU7_BRANCH_ID).is_err());
+        assert!(BranchId::try_from(NU7_PLACEHOLDER).is_err());
+    }
+
+    #[test]
+    fn nu8_branch_id_round_trip() {
+        /// The NU8 consensus branch identifier.
+        const NU8_BRANCH_ID: u32 = 0x42e1_3092;
+
+        assert_eq!(BranchId::try_from(NU8_BRANCH_ID), Ok(BranchId::Nu8));
+        assert_eq!(u32::from(BranchId::Nu8), NU8_BRANCH_ID);
+        assert_eq!(NetworkUpgrade::Nu8.branch_id(), BranchId::Nu8);
+        assert_eq!(BranchId::Nu8.network_upgrade(), Some(NetworkUpgrade::Nu8));
     }
 
     #[test]
@@ -1160,65 +1602,106 @@ mod tests {
             BranchId::Nu5.orchard_protocol_revision(),
             Some(OrchardProtocolRevision::InsecureV1)
         );
-        // Zecnero: `Nu6` (the Genesis upgrade) and `Nu6_1`, never the current upgrade on a Zecnero
-        // network, are mapped to the fixed circuit, so the unsound one is unreachable (Zecnero
-        // specification section 6.1).
-        assert_eq!(
-            BranchId::Nu6.orchard_protocol_revision(),
-            Some(OrchardProtocolRevision::V2)
-        );
         assert_eq!(
             BranchId::Nu6_1.orchard_protocol_revision(),
-            Some(OrchardProtocolRevision::V2)
+            Some(OrchardProtocolRevision::InsecureV1)
         );
         assert_eq!(
             BranchId::Nu6_2.orchard_protocol_revision(),
             Some(OrchardProtocolRevision::V2)
         );
-        // Zecnero: `Nu6_3` is NU2, under the fixed circuit (Zecnero specification section 6.1).
         assert_eq!(
             BranchId::Nu6_3.orchard_protocol_revision(),
-            Some(OrchardProtocolRevision::V2)
+            Some(OrchardProtocolRevision::V3)
         );
-        #[cfg(zcash_unstable = "nu7")]
         assert_eq!(
             BranchId::Nu7.orchard_protocol_revision(),
+            Some(OrchardProtocolRevision::V3)
+        );
+        assert_eq!(
+            BranchId::Nu8.orchard_protocol_revision(),
+            Some(OrchardProtocolRevision::V3)
+        );
+        #[cfg(zcash_unstable = "nutachyon")]
+        assert_eq!(
+            BranchId::NuTachyon.orchard_protocol_revision(),
             Some(OrchardProtocolRevision::V3)
         );
     }
 
     #[test]
     fn branch_id_for_height() {
-        // Zecnero: Mainnet's branch from height 1 is NU2's, 0x03524D5A, implemented as `Nu6_3`
-        // (Zecnero specification section 6).
         assert_eq!(
             BranchId::for_height(&MAIN_NETWORK, BlockHeight(0)),
             BranchId::Sprout,
         );
         assert_eq!(
-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(1)),
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(419_199)),
+            BranchId::Overwinter,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(419_200)),
+            BranchId::Sapling,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(903_000)),
+            BranchId::Heartwood,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(1_046_400)),
+            BranchId::Canopy,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(1_687_104)),
+            BranchId::Nu5,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(2_726_399)),
+            BranchId::Nu5,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(2_726_400)),
+            BranchId::Nu6,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_146_400)),
+            BranchId::Nu6_1,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_364_599)),
+            BranchId::Nu6_1,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_364_600)),
+            BranchId::Nu6_2,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_428_142)),
+            BranchId::Nu6_2,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_428_143)),
             BranchId::Nu6_3,
         );
         assert_eq!(
-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(u32::MAX)),
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_543_404)),
             BranchId::Nu6_3,
         );
-
-        // Zecnero: the Testnet starts with the Genesis upgrade (0x01524D5A, `Nu6`) at height 1,
-        // then NU1 (`Nu6_2`) and NU2 (`Nu6_3`) at their heights.
-        for (height, branch_id) in [
-            (1, BranchId::Nu6),
-            (ZECNERO_TESTNET_NU1_HEIGHT - 1, BranchId::Nu6),
-            (ZECNERO_TESTNET_NU1_HEIGHT, BranchId::Nu6_2),
-            (ZECNERO_TESTNET_NU2_HEIGHT - 1, BranchId::Nu6_2),
-            (ZECNERO_TESTNET_NU2_HEIGHT, BranchId::Nu6_3),
-            (u32::MAX, BranchId::Nu6_3),
-        ] {
-            assert_eq!(
-                BranchId::for_height(&TEST_NETWORK, BlockHeight(height)),
-                branch_id,
-                "Testnet height {height}",
-            );
-        }
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_543_405)),
+            BranchId::Nu7,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_684_999)),
+            BranchId::Nu7,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_685_000)),
+            BranchId::Nu8,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(10_000_000)),
+            BranchId::Nu8,
+        );
     }
 }

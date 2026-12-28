@@ -1,0 +1,131 @@
+diff --git a/src/transaction/builder.rs b/src/transaction/builder.rs
+index 2234069..6d6c78e 100644
+--- a/src/transaction/builder.rs
++++ b/src/transaction/builder.rs
+@@ -1412,6 +1412,8 @@ impl<P, U> Builder<P, U> {
+                 BranchId::Nu6_3 => true,
+                 BranchId::Nu7 => true,
+                 BranchId::Nu8 => true,
++                // Qevranta: Zecnero branches carry Ironwood from Genesis.
++                BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => true,
+                 #[cfg(zcash_unstable = "nutachyon")]
+                 BranchId::NuTachyon => true,
+                 _ => false,
+@@ -1535,6 +1537,65 @@ impl<P: consensus::Parameters> Builder<P, ()> {
+         }
+     }
+ 
++    // Qevranta: a variant of `Builder::new` for consensus branches that
++    // `BranchId::for_height` cannot derive (the ZMR variants, which belong to no
++    // upgrade in `UPGRADES_IN_ORDER`). The caller states the branch in force at
++    // `target_height`; everything else matches `Builder::new`.
++    pub fn new_for_branch(
++        params: P,
++        target_height: BlockHeight,
++        build_config: BuildConfig,
++        consensus_branch_id: BranchId,
++    ) -> Self {
++        let bundle_version =
++            bundle_version_for_branch(consensus_branch_id, orchard::ValuePool::Orchard);
++        let tx_version = match &build_config {
++            BuildConfig::V7Coinbase(_) => TxVersion::V7,
++            _ => TxVersion::suggested_for_branch(consensus_branch_id),
++        };
++
++        let orchard_builder = bundle_version.and_then(|v| build_config.orchard_builder(v));
++        let orchard_bundle_version = orchard_builder.as_ref().and(bundle_version);
++
++        let ironwood_builder = if tx_version.has_ironwood() {
++            build_config.ironwood_builder()
++        } else {
++            None
++        };
++
++        let sapling_builder = build_config
++            .sapling_builder_config(&params, target_height)
++            .map(|(bundle_type, anchor)| {
++                sapling::builder::Builder::new(
++                    zip212_enforcement(&params, target_height),
++                    bundle_type,
++                    anchor,
++                )
++            });
++
++        let expiry_height = if build_config.is_coinbase() {
++            target_height
++        } else {
++            target_height + default_tx_expiry_delta(consensus_branch_id)
++        };
++
++        Builder {
++            params,
++            tx_version,
++            consensus_branch_id,
++            build_config,
++            target_height,
++            expiry_height,
++            zip233_amount: Zatoshis::ZERO,
++            transparent_builder: TransparentBuilder::empty(),
++            sapling_builder,
++            orchard_builder,
++            orchard_bundle_version,
++            ironwood_builder,
++            _progress_notifier: (),
++        }
++    }
++
+     /// Sets the notifier channel, where progress of building the transaction is sent.
+     ///
+     /// An update is sent after every Sapling Spend or Output is computed, and the `u32`
+diff --git a/src/transaction/mod.rs b/src/transaction/mod.rs
+index a8ce709..8026302 100644
+--- a/src/transaction/mod.rs
++++ b/src/transaction/mod.rs
+@@ -294,6 +294,9 @@ impl TxVersion {
+             BranchId::Nu6_3 => TxVersion::V6,
+             BranchId::Nu7 => TxVersion::V6,
+             BranchId::Nu8 => TxVersion::V6,
++            // Qevranta: Zecnero's own branches (ZMR) never adopt the ZIP 248 v7 form;
++            // v6 is the newest format a ZMR node accepts.
++            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => TxVersion::V6,
+             #[cfg(zcash_unstable = "nutachyon")]
+             BranchId::NuTachyon => TxVersion::V7,
+         }
+@@ -329,6 +332,8 @@ impl TxVersion {
+                 Nu6_3 => true,
+                 Nu7 => false, // ZIP 2003
+                 Nu8 => false,
++                // Qevranta: Zecnero runs NU6-era rules; v4 has not been valid since NU6.
++                ZmrGenesis | ZmrNu1 | ZmrNu2 => false,
+                 #[cfg(zcash_unstable = "nutachyon")]
+                 NuTachyon => false,
+             },
+@@ -338,6 +343,8 @@ impl TxVersion {
+                 Nu6_3 => true,
+                 Nu7 => true,
+                 Nu8 => true,
++                // Qevranta: Zecnero branches accept v5, as every NU6-era branch does.
++                ZmrGenesis | ZmrNu1 | ZmrNu2 => true,
+                 #[cfg(zcash_unstable = "nutachyon")]
+                 NuTachyon => true,
+             },
+@@ -347,6 +354,8 @@ impl TxVersion {
+                 Nu6_3 => true, // Ironwood / NU6.3
+                 Nu7 => true,   // NU7 retains the existing v6 transaction format.
+                 Nu8 => true,
++                // Qevranta: Zecnero branches take v6 (Ironwood-era ruleset).
++                ZmrGenesis | ZmrNu1 | ZmrNu2 => true,
+                 #[cfg(zcash_unstable = "nutachyon")]
+                 NuTachyon => true,
+             },
+@@ -4818,6 +4827,10 @@ pub mod testing {
+             BranchId::Nu6_3 => Just(TxVersion::V6).boxed(),
+             BranchId::Nu7 => Just(TxVersion::V6).boxed(),
+             BranchId::Nu8 => Just(TxVersion::V7).boxed(),
++            // Qevranta: Zecnero's branches take v6, never v7.
++            BranchId::ZmrGenesis | BranchId::ZmrNu1 | BranchId::ZmrNu2 => {
++                Just(TxVersion::V6).boxed()
++            }
+             #[cfg(zcash_unstable = "nutachyon")]
+             BranchId::NuTachyon => Just(TxVersion::V7).boxed(),
+         }

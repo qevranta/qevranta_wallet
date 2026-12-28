@@ -9,15 +9,11 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
-# Zecnero: this vendored copy sits inside the zecnerod repository but is not a member
-# of its workspace, so it declares an empty one of its own and builds standalone.
-[workspace]
-
 [package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.91"
 name = "zcash_protocol"
-version = "0.10.1"
+version = "0.12.1"
 authors = [
     "Jack Grigg <jack@electriccoin.co>",
     "Kris Nuttycombe <kris@nutty.land>",
@@ -29,7 +25,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Zcash protocol network constants and value types."
-homepage = "https://github.com/zcash/librustzcash"
 readme = "README.md"
 keywords = ["zcash"]
 categories = ["cryptography::cryptocurrencies"]
@@ -77,12 +72,12 @@ features = ["alloc"]
 default-features = false
 
 [dependencies.incrementalmerkletree]
-version = "0.8.2"
+version = "0.9"
 optional = true
 default-features = false
 
 [dependencies.incrementalmerkletree-testing]
-version = "0.3"
+version = "0.4"
 optional = true
 
 [dependencies.memuse]
@@ -91,21 +86,24 @@ optional = true
 default-features = false
 
 [dependencies.proptest]
-version = ">=1,<1.7"
+version = "1.12"
 optional = true
 
 [dependencies.zcash_encoding]
-version = "0.4"
+version = "0.6.0"
 default-features = false
 
 [dev-dependencies.proptest]
-version = ">=1,<1.7"
+version = "1.12"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0
 check-cfg = [
     "cfg(tokio_unstable)",
-    'cfg(zcash_unstable, values("nu7"))',
+    'cfg(zcash_unstable, values("nutachyon"))',
     "cfg(live_network_tests)",
 ]
+
+# Qevranta: standalone vendored crate, not a workspace member.
+[workspace]

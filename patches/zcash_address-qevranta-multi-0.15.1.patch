@@ -1,0 +1,39 @@
+diff --git a/src/kind/unified.rs b/src/kind/unified.rs
+index 86839b9..06ade78 100644
+--- a/src/kind/unified.rs
++++ b/src/kind/unified.rs
+@@ -1424,6 +1424,34 @@ pub trait Encoding: private::SealedContainer {
+         bech32::encode::<Bech32mZip316>(Hrp::parse_unchecked(hrp), &self.to_jumbled_bytes(hrp))
+             .expect("F4Jumble ensures length is short enough by construction")
+     }
++
++    // Qevranta: networks outside Zcash's three (ZMR today, more coins later)
++    // carry their own HRPs that `hrp_network` does not know. These two methods
++    // make the HRP explicit so a wallet can encode and decode under its own
++    // prefix through this same, sealed container logic (F4Jumble, padding,
++    // item rules unchanged). `decode_with_hrp` does not identify a network: it
++    // returns the revision only, leaving network attribution to the caller,
++    // which knows the HRP it asked for.
++    fn encode_with_hrp(&self, hrp: &str) -> String {
++        bech32::encode::<Bech32mZip316>(Hrp::parse_unchecked(hrp), &self.to_jumbled_bytes(hrp))
++            .expect("F4Jumble ensures length is short enough by construction")
++    }
++
++    fn decode_with_hrp(hrp: &str, s: &str) -> Result<(Revision, Self), ParseError> {
++        let parsed = CheckedHrpstring::new::<Bech32mZip316>(s)
++            .map_err(|_| ParseError::NotUnified)?;
++        if parsed.hrp().as_str() != hrp {
++            return Err(ParseError::UnknownPrefix(parsed.hrp().as_str().to_string()));
++        }
++        // The revision follows from the HRP: one of this crate's own HRPs has
++        // its revision here; any other HRP (a coin this crate does not know,
++        // e.g. ZMR's `nu`/`nuview`/`nuivk`) is Revision 0 today. The item rules
++        // of R0 apply.
++        let revision = Self::hrp_network(hrp).map(|(_, r)| r).unwrap_or(Revision::R0);
++        let data = crate::encoding::data_to_bytes(&parsed)
++            .ok_or_else(|| ParseError::InvalidEncoding("Invalid Bech32m padding bits".to_string()))?;
++        Self::parse_internal(hrp, data, revision).map(|value| (revision, value))
++    }
+ }
+ 
+ /// Trait for Unified containers, that exposes the items within them.
