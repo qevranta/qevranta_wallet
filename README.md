@@ -41,6 +41,31 @@ Qevranta Wallet is a non-custodial, Tor-routed wallet for shielded ZMR (Zecnero)
 - Your passphrase is stretched with Argon2id. Wallet data is sealed with XChaCha20-Poly1305.
 - Your 24-word recovery phrase is the only backup. Anyone with it can spend your funds. If you lose it, nobody can recover the funds, including the developers.
 - Do not share your recovery phrase, wallet files or logs.
+- 
+## Testers wanted
+
+Qevranta Wallet is pre-1.0 and we want people to try it and tell us what breaks. Small amounts only — the app has not been independently audited.
+
+How to help:
+
+- Download a build from the [Releases](https://github.com/qevranta/qevranta_wallet/releases) page (Windows, Android, Linux) and install it.
+- Run the checklist below with a **small** amount on each coin. Report anything that looks wrong, even if it is just "slow" or "confusing".
+- Send feedback through GitHub [Issues](https://github.com/qevranta/qevranta_wallet/issues) — bug reports and feature requests are both welcome. For anything sensitive, see [Report a vulnerability](#report-a-vulnerability).
+- Windows build has been more thoroughly tested then Linux or Android. Windows create, restore, send, receive, and swap are have all confirmed working. 
+
+**What to test for 0.3.0**
+
+- Create and restore a ZMR wallet and a ZEC wallet; note whether each shows the right coin in the wallet list. (Windows tested working)
+- Receive to a fresh address on each coin (QR code and copy button), and confirm the payment appears and the balance updates. (Windows tested working)
+- Sync from scratch on each coin: how long does it take over Tor, and does it stall or finish? (Windows tested working, confirmed very long- gRPC + Lightwalletd next on roadmap) Not tested: syncing from own custom node other then Qevranta's
+- Send a small shielded payment on each coin. On ZEC, send from a balance that includes Ironwood and check the preview shows the right input total and fee. (Windows tested working)
+- On ZEC, use "Shield balance to Ironwood" and confirm the balance moves to Ironwood.
+- Try the swap screen: check the wallet's own coin is shown (not assumed to be ZEC), and try one swap if a provider lists the pair. (Windows tested working)
+- Settings: export wallet details, **reveal your recovery phrase** (check it is masked until tapped and hides again), and check your recovery phrase against what you wrote down. (Windows tested working)
+- Lock screen, device lock and re-authentication prompts.
+- Anything in [Known limitations](#known-limitations) that you can confirm or refute.
+
+Please **do not** post recovery phrases, wallet files, or wallet logs publicly. Logs and screenshots can contain address or transaction details — redact them before filing an issue.
 
 ## Known limitations
 
