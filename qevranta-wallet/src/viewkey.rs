@@ -1,5 +1,7 @@
 //! Viewing keys: export (ZIP-316 unified full and incoming viewing keys, the ZIP-32 Sapling
-//! extended full viewing key) and import, for watch-only wallets (API v4.2).
+//! extended full viewing key) and import, for watch-only wallets (API v4.2). Both coins are
+//! covered: the tables below are Zecnero's; Zcash's keys use the `u`/`uview`/`zxviews`
+//! family, which `import_viewing_key_for` checks separately (`viewkey.rs`, ZEC branch).
 //!
 //! Encodings, all with Zecnero's prefixes from the vendored zcash_protocol constants:
 //!
@@ -23,6 +25,16 @@
 //! part of any export: transparent addresses only receive coinbase on Zecnero, and an exchange
 //! never takes transparent deposits.
 //!
+//! ZEC Revision 2 post-quantum P2SH (ZIP 273, NU8): a Revision 2 UIVK carries the
+//! `PqP2shReceivers` list (typecode 0x04, Bonsai scheme) beside Orchard, under the R2 HRPs
+//! (`uvi1...` Mainnet, `uvitest1...` Testnet). A plain ZEC wallet has no PQ list (no derivation path
+//! for Bonsai keys exists), so its UIVK stays Revision 0; `encode_uivk` switches to R2 when a
+//! list is present. A UIVK with a PQ list has no `Sapling` item (ZIP 273 forbids it). A UFVK
+//! cannot carry the list: the codec defines no PQ item for a full viewing key, so `encode_ufvk`
+//! stays R0 and a full key does not include the PQ receivers.
+//! Revision 2 UIVKs are decoded for ZEC only (ZMR has no R2 addresses or keys); an R2 UIVK with
+//! no PQ list is accepted as a plain R2 UIVK (`decode`); a PQ item in an R0 UIVK is refused.
+//!
 //! Mainnet is Orchard only (API v4.3): its keys carry only the Orchard item, it has no Sapling
 //! forms, and an imported Mainnet key is used for its Orchard item alone.
 //!
@@ -33,6 +45,8 @@
 //! - **Incoming viewing key** (UIVK): incoming payments to the account's external addresses
 //!   (amount, memo, receiving address) only. Not spends, change, outgoing payments or the
 //!   balance after spends. Not the power to spend.
+
+use std::fmt;
 
 use orchard::keys::{
     FullViewingKey as OrchardFvk, IncomingViewingKey as OrchardIvk,
@@ -51,10 +65,60 @@ use zip32::Scope;
 use crate::error::{Result, WalletError};
 use crate::params::{CoinPolicy, Network, ZcashCoin, ZcashParams};
 
+// Debug never prints key material: a logged viewing key reveals the account's history.
+impl fmt::Debug for SaplingView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SaplingView::Full(_) => f.write_str("SaplingView::Full(<redacted>)"),
+            SaplingView::Incoming(_) => f.write_str("SaplingView::Incoming(<redacted>)"),
+        }
+    }
+}
+
+impl fmt::Debug for OrchardView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OrchardView::Full(_) => f.write_str("OrchardView::Full(<redacted>)"),
+            OrchardView::Incoming(_) => f.write_str("OrchardView::Incoming(<redacted>)"),
+        }
+    }
+}
+
+impl fmt::Debug for ViewingKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ViewingKeys")
+            .field("sapling", &self.sapling.as_ref().map(|_| "<redacted>"))
+            .field("orchard", &self.orchard.as_ref().map(|_| "<redacted>"))
+            .field(
+                "pq_receivers",
+                &self.pq_receivers.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl fmt::Debug for ViewingKeyExport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ViewingKeyExport")
+            .field("network", &self.network)
+            .field("keys", &"<redacted>")
+            .finish()
+    }
+}
+
+impl fmt::Debug for DecodedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecodedKey")
+            .field("keys", &"<redacted>")
+            .field("encoding", &self.encoding)
+            .finish()
+    }
+}
+
 /// A wallet's Sapling viewing capability.
 // One per wallet: the size difference between the variants does not matter.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum SaplingView {
     /// Full viewing key: both scopes, nullifiers, outgoing recovery.
     Full(DiversifiableFullViewingKey),
@@ -63,7 +127,7 @@ pub enum SaplingView {
 }
 
 /// A wallet's Orchard viewing capability.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum OrchardView {
     Full(OrchardFvk),
     Incoming(OrchardIvk),
@@ -71,10 +135,14 @@ pub enum OrchardView {
 
 /// Viewing keys of one account: what a scan, the address book and the history need. A
 /// seeded wallet has full keys for both pools; a watch-only wallet has what was imported.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ViewingKeys {
     pub sapling: Option<SaplingView>,
     pub orchard: Option<OrchardView>,
+    /// ZEC Revision 2 post-quantum P2SH receivers (ZIP 273) as a UIVK carries them; only a
+    /// watch-only wallet imported from an R2 UIVK has them. No derivation path for Bonsai
+    /// keys is defined, so a seeded wallet has `None` here.
+    pub pq_receivers: Option<unified::PqP2shReceivers>,
 }
 
 /// What a watch-only wallet can see (API v4.2).
@@ -88,13 +156,17 @@ pub enum ViewScope {
 }
 
 /// The encodings of one account's viewing keys, as `export` returns them (API v4.2).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewingKeyExport {
     pub network: Network,
     /// ZIP-316 unified full viewing key: Sapling and Orchard items (`nuview1...`). `None` for a
     /// watch-only wallet imported from an incoming viewing key.
     pub ufvk: Option<String>,
-    /// ZIP-316 unified incoming viewing key: Sapling and Orchard items (`nuivk1...`).
+    /// ZIP-316 unified incoming viewing key: Sapling and Orchard items (`nuivk1...`). ZEC with
+    /// a PQ receiver list: a Revision 2 key (`uvi1...`) whose list has one entry, at index 0, and
+    /// no index-mapping item. The omitted mapping means index 0 maps to that entry, so the holder
+    /// may issue the index-0 PQ receiver (address issuance, not spending). No monitoring-only R2
+    /// export exists: the codec cannot encode the explicit empty mapping (0xE2).
     pub uivk: String,
     /// ZIP-32 Sapling extended full viewing key (`nxviews1...`), the zcashd
     /// `z_exportviewingkey` format. Only from a seeded wallet (it carries the chain code), or
@@ -136,6 +208,20 @@ fn sapling_fvk_hrp(coin: ZcashCoin, network: Network) -> &'static str {
     }
 }
 
+/// HRP of a Revision 2 ZEC unified incoming viewing key (`uvi` Mainnet, `uvitest` Testnet,
+/// `uviregtest` Regtest), the only UIVK form that can carry a post-quantum P2SH
+/// receiver list. `None` for Zecnero: it has no Revision 2 key encodings.
+fn r2_uivk_hrp(coin: ZcashCoin, network: Network) -> Option<&'static str> {
+    if coin != ZcashCoin::Zcash {
+        return None;
+    }
+    Some(match network {
+        Network::Mainnet => zcash_address::constants::mainnet::HRP_UNIFIED_IVK_R2,
+        Network::Testnet => zcash_address::constants::testnet::HRP_UNIFIED_IVK_R2,
+        Network::Regtest => zcash_address::constants::regtest::HRP_UNIFIED_IVK_R2,
+    })
+}
+
 fn coin_name(coin: ZcashCoin) -> &'static str {
     match coin {
         ZcashCoin::Zecnero => "Zecnero",
@@ -148,11 +234,89 @@ fn bad(m: impl Into<String>) -> WalletError {
 }
 
 impl ViewingKeys {
+    /// The post-quantum P2SH receiver list of a seed-backed ZEC wallet, under the ZIP 333
+    /// "Initial restrictions": the external scope, key index 0, Bonsai regular mode, one
+    /// receiver. Zecnero returns `None` (no post-quantum support).
+    ///
+    /// The receiver is derived from the seed with `zcash_keys`' ZIP 333 implementation;
+    /// the wallet never derives a PQ key from an imported receiver.
+    pub fn seed_pq_receivers(
+        coin: ZcashCoin,
+        network: Network,
+        seed: &[u8],
+    ) -> Result<Option<unified::PqP2shReceivers>> {
+        if coin != ZcashCoin::Zcash {
+            return Ok(None);
+        }
+        let (_, public_key) = Self::seed_pq_signer(network, seed)?;
+        let receiver = zcash_keys::keys::transparent::pq::pq_receiver(&public_key);
+        Ok(unified::PqP2shReceivers::from_receivers(&[receiver]))
+    }
+
+    /// The same ZIP 333 origin is used for receive, restore, and spend.
+    pub(crate) fn seed_pq_signer(
+        network: Network,
+        seed: &[u8],
+    ) -> Result<(
+        zcash_keys::keys::transparent::pq::SeedPqSigner,
+        zcash_transparent::bundle::pq::bonsai::PublicKey,
+    )> {
+        use zcash_keys::keys::transparent::pq::{PqKeyOrigin, SeedPqSigner};
+        use zcash_transparent::bundle::pq::{bonsai::KeyMode, PqKeyIndex, Scheme};
+        let index = PqKeyIndex::from_u32(0)
+            .ok_or_else(|| WalletError::Internal("PQ key index 0".into()))?;
+        let origin = PqKeyOrigin::zip333(
+            match network {
+                Network::Mainnet => NetworkType::Main,
+                Network::Testnet => NetworkType::Test,
+                Network::Regtest => NetworkType::Regtest,
+            },
+            zip32::AccountId::ZERO,
+            Scope::External,
+            index,
+            Scheme::BONSAI,
+            KeyMode::Regular,
+        );
+        let mut signer = SeedPqSigner::new(secrecy::SecretVec::new(seed.to_vec()))
+            .map_err(|e| WalletError::Internal(format!("PQ signer: {e}")))?;
+        let public_key = signer
+            .public_key(&origin)
+            .map_err(|e| WalletError::Internal(format!("PQ key: {e}")))?;
+        signer.register(origin, public_key);
+        Ok((signer, public_key))
+    }
+
+    /// Full keys of a seeded wallet, with the seed's PQ receiver list.
+    pub fn full_with_pq(
+        dfvk: DiversifiableFullViewingKey,
+        ofvk: OrchardFvk,
+        pq_receivers: Option<unified::PqP2shReceivers>,
+    ) -> ViewingKeys {
+        ViewingKeys {
+            sapling: Some(SaplingView::Full(dfvk)),
+            orchard: Some(OrchardView::Full(ofvk)),
+            pq_receivers,
+        }
+    }
+
+    /// The full Orchard key alone (no Sapling), with the seed's PQ receiver list.
+    pub fn orchard_only_with_pq(
+        ofvk: OrchardFvk,
+        pq_receivers: Option<unified::PqP2shReceivers>,
+    ) -> ViewingKeys {
+        ViewingKeys {
+            sapling: None,
+            orchard: Some(OrchardView::Full(ofvk)),
+            pq_receivers,
+        }
+    }
+
     /// Full keys of a seeded wallet.
     pub fn full(dfvk: DiversifiableFullViewingKey, ofvk: OrchardFvk) -> ViewingKeys {
         ViewingKeys {
             sapling: Some(SaplingView::Full(dfvk)),
             orchard: Some(OrchardView::Full(ofvk)),
+            pq_receivers: None,
         }
     }
 
@@ -161,6 +325,22 @@ impl ViewingKeys {
         ViewingKeys {
             sapling: None,
             orchard: Some(OrchardView::Full(ofvk)),
+            pq_receivers: None,
+        }
+    }
+
+    /// Watch-only keys from a ZEC Revision 2 UIVK: Orchard (and optionally Sapling) plus the
+    /// post-quantum P2SH receiver list. The list is kept as imported; it is not a spendable
+    /// receiver for this wallet yet.
+    pub fn from_r2_uivk(
+        orchard: Option<OrchardIvk>,
+        sapling: Option<SaplingIvk>,
+        pq_receivers: Option<unified::PqP2shReceivers>,
+    ) -> ViewingKeys {
+        ViewingKeys {
+            sapling: sapling.map(SaplingView::Incoming),
+            orchard: orchard.map(OrchardView::Incoming),
+            pq_receivers,
         }
     }
 
@@ -333,6 +513,15 @@ impl ViewingKeys {
     }
 
     /// ZIP-316 unified incoming viewing key (external scope).
+    ///
+    /// ZEC with a PQ receiver list encodes Revision 2 (`uvi...`, `uvitest...`) with the Orchard
+    /// and `PqP2sh` items; everything else stays Revision 0. A PQ list beside a Sapling item is
+    /// refused by the codec (ZIP 273), so that combination never encodes.
+    ///
+    /// The R2 UIVK carries no index-mapping item (0xE2). Vendor zcash_address 0.15.1 refuses
+    /// that typecode on encode and decode, so the omitted mapping is the only encoding: index 0
+    /// maps to the single entry, so the holder may issue that receiver (address issuance, not
+    /// spending). No monitoring-only R2 export exists until the codec can encode the empty mapping.
     pub fn encode_uivk(&self, coin: ZcashCoin, network: Network) -> Result<String> {
         let mut items = vec![];
         if let Some(i) = self.orchard_ivk() {
@@ -340,6 +529,21 @@ impl ViewingKeys {
         }
         if let Some(i) = self.sapling_ivk() {
             items.push(unified::Uitem::Data(unified::Ivk::Sapling(i.to_bytes())));
+        }
+        if let Some(pq) = &self.pq_receivers {
+            if coin != ZcashCoin::Zcash {
+                return Err(WalletError::InvalidAddress(
+                    "post-quantum receivers are ZEC Revision 2 keys only".into(),
+                ));
+            }
+            items.push(unified::Uitem::Data(unified::Ivk::PqP2sh(pq.clone())));
+            let u = unified::Uivk::try_from_items(unified::Revision::R2, items)
+                .map_err(|e| WalletError::Internal(format!("unified IVK: {e}")))?;
+            return Ok(u.encode_with_hrp(r2_uivk_hrp(coin, network).ok_or_else(|| {
+                WalletError::InvalidAddress(
+                    "post-quantum receivers are ZEC Revision 2 keys only".into(),
+                )
+            })?));
         }
         let u = unified::Uivk::try_from_items(unified::Revision::R0, items)
             .map_err(|e| WalletError::Internal(format!("unified IVK: {e}")))?;
@@ -369,6 +573,7 @@ impl ViewingKeys {
         ViewingKeys {
             sapling: self.sapling_ivk().map(SaplingView::Incoming),
             orchard: self.orchard_ivk().map(OrchardView::Incoming),
+            pq_receivers: self.pq_receivers.clone(),
         }
     }
 }
@@ -381,7 +586,7 @@ pub fn encode_sapling_extfvk(
     xfvk: &ExtendedFullViewingKey,
 ) -> String {
     let mut v = vec![];
-    xfvk.write(&mut v).expect("vec write");
+    xfvk.write(&mut v).expect("writing to a Vec cannot fail");
     let hrp =
         bech32::Hrp::parse(ZcashParams::new(coin, network).hrp_sapling_extended_full_viewing_key())
             .expect("valid HRP");
@@ -389,7 +594,7 @@ pub fn encode_sapling_extfvk(
 }
 
 /// What `decode` found.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DecodedKey {
     pub keys: ViewingKeys,
     /// "ufvk", "uivk" or "sapling-extfvk".
@@ -402,7 +607,9 @@ pub struct DecodedKey {
 pub fn decode(coin: ZcashCoin, network: Network, s: &str) -> Result<DecodedKey> {
     let s = s.trim();
     let lower = s.to_ascii_lowercase();
-    if lower.contains("secret") {
+    // A spending key starts with its HRP. Matching the prefix only keeps a viewing key
+    // that merely contains the word from being refused.
+    if lower.starts_with("secret") {
         return Err(bad("this is a spending key, not a viewing key; a watch-only wallet never holds a spending key"));
     }
     // The other coin's viewing-key prefixes. For Zecnero a Zcash uview/uivk/zxview key is a
@@ -455,6 +662,7 @@ pub fn decode(coin: ZcashCoin, network: Network, s: &str) -> Result<DecodedKey> 
         let mut k = ViewingKeys {
             sapling: None,
             orchard: None,
+            pq_receivers: None,
         };
         for item in ufvk.items() {
             match item {
@@ -475,13 +683,19 @@ pub fn decode(coin: ZcashCoin, network: Network, s: &str) -> Result<DecodedKey> 
         }
         return checked(coin, network, k, "ufvk");
     }
-    if let Ok((_revision, uivk)) = unified::Uivk::decode_with_hrp(
-        ZcashParams::new(coin, network).hrp_unified_ivk(),
-        s,
-    ) {
+    // ZIP 316 UIVK: Revision 0 under the coin's R0 HRP (`uivk...`), or ZEC Revision 2
+    // under the R2 HRP (`uvi...`, which can carry a post-quantum P2SH receiver list).
+    let uivk_hrps: Vec<&'static str> = std::iter::once(ZcashParams::new(coin, network).hrp_unified_ivk())
+        .chain(r2_uivk_hrp(coin, network))
+        .collect();
+    for hrp in uivk_hrps {
+        let Ok((revision, uivk)) = unified::Uivk::decode_with_hrp(hrp, s) else {
+            continue;
+        };
         let mut k = ViewingKeys {
             sapling: None,
             orchard: None,
+            pq_receivers: None,
         };
         for item in uivk.items() {
             match item {
@@ -496,6 +710,25 @@ pub fn decode(coin: ZcashCoin, network: Network, s: &str) -> Result<DecodedKey> 
                         Option::from(OrchardIvk::from_bytes(&b))
                             .ok_or_else(|| bad("invalid Orchard item"))?,
                     ))
+                }
+                // ZIP 273: the post-quantum P2SH receiver list is permitted only in a
+                // Revision 2 UIVK. The Revision 0 / 2 HRPs differ, so this arm only sees
+                // one in R2; a Revision 0 container carrying the raw typecode arrives as
+                // `Ivk::Unknown` and is refused by the check below.
+                unified::Ivk::PqP2sh(receivers) => {
+                    if revision != unified::Revision::R2 {
+                        return Err(bad(
+                            "a post-quantum P2SH receiver list is only permitted in a Revision 2 unified incoming viewing key (uvi...)",
+                        ));
+                    }
+                    k.pq_receivers = Some(receivers);
+                }
+                unified::Ivk::Unknown { typecode, .. } => {
+                    if typecode == u32::from(zcash_address::unified::DataTypecode::PqP2sh) {
+                        return Err(bad(
+                            "a post-quantum P2SH receiver item is only permitted in a Revision 2 unified incoming viewing key (uvi...)",
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -527,8 +760,7 @@ pub fn decode(coin: ZcashCoin, network: Network, s: &str) -> Result<DecodedKey> 
     // see it; the prefix refusal above already named it). For a ZMR wallet the fallback
     // below still reports a Zcash key of another network as WrongNetwork.
     if coin == ZcashCoin::Zecnero {
-        if let Ok((net, _revision, ufvk)) = unified::Ufvk::decode(s) {
-            let _ = ufvk;
+        if let Ok((net, _revision, _ufvk)) = unified::Ufvk::decode(s) {
             return Err(WalletError::WrongNetwork {
                 expected: network,
                 found: found_name(net).into(),
@@ -568,6 +800,7 @@ pub fn decode(coin: ZcashCoin, network: Network, s: &str) -> Result<DecodedKey> 
                 let k = ViewingKeys {
                     sapling: Some(SaplingView::Full(x.to_diversifiable_full_viewing_key())),
                     orchard: None,
+                    pq_receivers: None,
                 };
                 return checked(coin, network, k, "sapling-extfvk");
             }
@@ -596,7 +829,7 @@ fn checked(
         .is_some_and(|h| policy.sapling_allowed_at(h));
     if !sapling_ever {
         k.sapling = None;
-        if k.orchard.is_none() {
+        if k.orchard.is_none() && k.pq_receivers.is_none() {
             return Err(bad(format!(
                 "{} {network} is Orchard only and this key has no Orchard item; import the unified viewing key \
                  (`viewing-key`) of a {network} wallet",
@@ -604,7 +837,7 @@ fn checked(
             )));
         }
     }
-    if k.sapling.is_none() && k.orchard.is_none() {
+    if k.sapling.is_none() && k.orchard.is_none() && k.pq_receivers.is_none() {
         return Err(bad(
             "the key has no Sapling or Orchard item; transparent viewing keys are not supported",
         ));
@@ -888,6 +1121,134 @@ mod tests {
         assert!(matches!(
             decode(ZEC, Network::Mainnet, &v.encode_ufvk(ZEC, Network::Testnet).unwrap()),
             Err(WalletError::WrongNetwork { .. })
+        ));
+    }
+
+    // ---- ZEC Revision 2 post-quantum P2SH (ZIP 273 / ZIP 333) ----
+
+    fn synthetic_pq() -> unified::PqP2shReceivers {
+        unified::PqP2shReceivers::from_receivers(&[unified::PqP2shReceiver::from_parts(
+            unified::PqScheme::BONSAI,
+            [0x11; 32],
+        )])
+        .expect("a one-entry list is non-empty")
+    }
+
+    /// ZIP 333 under the Initial restrictions: the external scope, index 0, Bonsai regular
+    /// mode. The seed is the all-abandon test phrase (no real keys).
+    #[test]
+    fn zec_seeded_wallet_derives_one_pq_receiver_at_index_zero() {
+        let seed = crate::keys::SeedPhrase::parse(ABANDON).unwrap().to_seed();
+        let z = ViewingKeys::seed_pq_receivers(ZEC, Network::Mainnet, &seed[..])
+            .unwrap()
+            .expect("ZEC gets a PQ receiver");
+        let list: Vec<_> = z.receivers().collect();
+        assert_eq!(list.len(), 1, "Initial restrictions: one index-0 receiver");
+        assert_eq!(list[0].scheme(), unified::PqScheme::BONSAI);
+        // Deterministic for a seed, and the same on Testnet (same coin type as Regtest).
+        let t = ViewingKeys::seed_pq_receivers(ZEC, Network::Testnet, &seed[..])
+            .unwrap()
+            .unwrap();
+        let t2 = ViewingKeys::seed_pq_receivers(ZEC, Network::Testnet, &seed[..])
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.as_bytes(), t2.as_bytes());
+        assert_ne!(t.as_bytes(), z.as_bytes(), "Mainnet and Testnet coin types differ");
+        // A different seed gives a different receiver.
+        let other = crate::keys::SeedPhrase::parse(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        )
+        .unwrap()
+        .to_seed();
+        let o = ViewingKeys::seed_pq_receivers(ZEC, Network::Mainnet, &other[..])
+            .unwrap()
+            .unwrap();
+        assert_ne!(o.as_bytes(), z.as_bytes());
+        // Zecnero has no post-quantum support: never a receiver.
+        assert!(ViewingKeys::seed_pq_receivers(ZMR, Network::Mainnet, &seed[..])
+            .unwrap()
+            .is_none());
+        assert!(ViewingKeys::seed_pq_receivers(ZMR, Network::Testnet, &seed[..])
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn zec_r2_uivk_carries_the_pq_list_and_roundtrips() {
+        let seed = crate::keys::SeedPhrase::parse(ABANDON).unwrap().to_seed();
+        let net = Network::Testnet;
+        let s = SaplingKeys::from_seed(ZEC, net, &seed[..]);
+        let o = OrchardKeys::from_seed(ZEC, net, &seed[..]).unwrap();
+        let pq = ViewingKeys::seed_pq_receivers(ZEC, net, &seed[..]).unwrap();
+        let list = pq.expect("ZEC Testnet derives a PQ receiver");
+        // ZIP 273: PQ beside Sapling is refused by the codec, so the R2 UIVK is built
+        // from the Orchard and PQ items alone (no Sapling).
+        let v = ViewingKeys::from_r2_uivk(Some(o.fvk.clone().to_ivk(Scope::External)), None, Some(list.clone()));
+        let uivk = v.encode_uivk(ZEC, net).unwrap();
+        assert!(uivk.starts_with("uvitest1"), "R2 UIVK HRP: {uivk}");
+        let d = decode(ZEC, net, &uivk).unwrap();
+        assert_eq!(d.encoding, "uivk");
+        let got = d.keys.pq_receivers.as_ref().expect("the PQ list round-trips");
+        assert_eq!(got.as_bytes(), list.as_bytes());
+        assert_eq!(d.keys.scope(), ViewScope::Incoming);
+        // Exporting the imported key again is the same string.
+        assert_eq!(d.keys.encode_uivk(ZEC, net).unwrap(), uivk);
+    }
+
+    /// Regression: the R2 UIVK's omitted index mapping means index 0 maps to the one entry.
+    /// The seeded list must stay a single index-0 entry, and nothing beyond index 0 may resolve.
+    #[test]
+    fn zec_r2_uivk_pq_list_is_one_entry_mapped_at_index_zero() {
+        let seed = crate::keys::SeedPhrase::parse(ABANDON).unwrap().to_seed();
+        let net = Network::Testnet;
+        let o = OrchardKeys::from_seed(ZEC, net, &seed[..]).unwrap();
+        let list = ViewingKeys::seed_pq_receivers(ZEC, net, &seed[..]).unwrap().unwrap();
+        let v = ViewingKeys::from_r2_uivk(Some(o.fvk.clone().to_ivk(Scope::External)), None, Some(list));
+        let uivk = v.encode_uivk(ZEC, net).unwrap();
+        let d = decode(ZEC, net, &uivk).unwrap();
+        let got = d.keys.pq_receivers.as_ref().expect("the PQ list round-trips");
+        assert_eq!(got.receivers().count(), 1, "one entry: index 0 is the only receiver");
+        assert!(got.get(0).is_some(), "omitted mapping: index 0 maps to the entry");
+        assert!(got.get(1).is_none(), "no other index resolves");
+        // The export never gains an explicit mapping item: the same key re-encodes identically.
+        assert_eq!(d.keys.encode_uivk(ZEC, net).unwrap(), uivk);
+    }
+
+    #[test]
+    fn zec_r2_uivk_sign_holder_with_sapling_keeps_r0_and_no_pq_item() {
+        // A plain seeded ZEC Testnet key (with Sapling) stays Revision 0 and has no PQ item,
+        // because ZIP 273 forbids Sapling beside a PQ receiver.
+        let (_, _, v) = keys(ZEC, Network::Testnet);
+        let uivk = v.encode_uivk(ZEC, Network::Testnet).unwrap();
+        assert!(uivk.starts_with("uivktest1"), "{uivk}");
+        assert!(decode(ZEC, Network::Testnet, &uivk).unwrap().keys.pq_receivers.is_none());
+        // A Zecnero key is never voicen Revision 2, with or without a list.
+        let (_, _, z) = keys(ZMR, Network::Testnet);
+        let zuivk = z.encode_uivk(ZMR, Network::Testnet).unwrap();
+        assert!(zuivk.starts_with("nuivktest1"), "{zuivk}");
+    }
+
+    #[test]
+    fn pq_list_beside_sapling_is_refused_on_export() {
+        let seed = crate::keys::SeedPhrase::parse(ABANDON).unwrap().to_seed();
+        let s = SaplingKeys::from_seed(ZEC, Network::Testnet, &seed[..]);
+        let o = OrchardKeys::from_seed(ZEC, Network::Testnet, &seed[..]).unwrap();
+        let v = ViewingKeys::full_with_pq(s.dfvk.clone(), o.fvk.clone(), Some(synthetic_pq()));
+        assert!(
+            v.encode_uivk(ZEC, Network::Testnet).is_err()
+                || decode(ZEC, Network::Testnet, &v.encode_uivk(ZEC, Network::Testnet).unwrap())
+                    .is_err()
+        );
+    }
+
+    #[test]
+    fn zmr_never_encodes_a_pq_list() {
+        let seed = crate::keys::SeedPhrase::parse(ABANDON).unwrap().to_seed();
+        let o = OrchardKeys::from_seed(ZMR, Network::Testnet, &seed[..]).unwrap();
+        let v = ViewingKeys::orchard_only_with_pq(o.fvk.clone(), Some(synthetic_pq()));
+        assert!(matches!(
+            v.encode_uivk(ZMR, Network::Testnet),
+            Err(WalletError::InvalidAddress(_))
         ));
     }
 

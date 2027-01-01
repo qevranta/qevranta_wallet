@@ -49,7 +49,8 @@ use crate::error::{Result, WalletError};
 use crate::keys::{self, Chain, SeedPhrase};
 use crate::params::Network;
 
-/// Rolls of a six-sided die for 24 words: ceil(256 / log2 6) = 99.
+/// Rolls of a six-sided die for 24 words: 256 / log2 6 is 99.02, so 99 rolls (the floor) are
+/// used and fall 0.09 bits short of 256; see the module doc.
 pub const DICE_ROLLS: usize = 99;
 /// Words in the seed phrase the ceremony uses.
 pub const SEED_WORDS: usize = 24;
@@ -633,7 +634,7 @@ mod tests {
 
     /// Mainnet parameters: coin type 8733, P2PKH "N1..." and P2SH "N3..." addresses.
     #[test]
-    fn mainnet_path_and_encodings() {
+    fn key_paths_and_kit_encodings() {
         assert_eq!(key_path(Network::Mainnet), "m/44'/8733'/0'/0/0");
         assert_eq!(key_path(Network::Testnet), "m/44'/1'/0'/0/0");
         assert_eq!(key_path(Network::Regtest), "m/44'/1'/0'/0/0");
@@ -689,8 +690,8 @@ mod tests {
             assert!(!kit.contains(&pair.join(" ")), "seed words in the kit");
         }
         assert!(!kit.contains(&hex::encode(k.secret().secret_bytes())));
-        // Mainnet's id from block 1 is its launch release's: the kit names no id (never the
-        // Genesis branch, nor this build's own schedule) and says where to take it from.
+        // Mainnet's id from block 1 is NU2's, 0x03524D5A (`params::branch_id_for`), not the
+        // Genesis 01524d5a. The kit names no id and says where to take it from.
         for id in ["01524d5a", "02524d5a", "03524d5a"] {
             assert!(!kit.to_ascii_lowercase().contains(id), "{id}: {kit}");
         }

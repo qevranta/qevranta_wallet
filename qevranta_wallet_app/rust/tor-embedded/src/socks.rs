@@ -122,6 +122,7 @@ pub async fn serve(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let client = Arc::new(Mutex::new(client));
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -256,15 +257,24 @@ async fn read_handshake(stream: &mut TcpStream) -> Result<(String, u16), String>
 
 async fn handle(
     mut stream: TcpStream,
-    client: Client,
+    clients: Arc<Mutex<Client>>,
     permit: OwnedSemaphorePermit,
 ) -> Result<(), String> {
     let (host, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_handshake(&mut stream))
         .await
         .map_err(|_| "socks handshake timed out".to_string())??;
 
+    let client = clients.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let attempt =
         tokio::time::timeout(CONNECT_TIMEOUT, client.connect((host.as_str(), port))).await;
+    if !matches!(&attempt, Ok(Ok(_))) && host.to_ascii_lowercase().ends_with(".onion") {
+        // A new SOCKS socket alone can reuse a failed onion circuit. Give the next
+        // CONNECT fresh circuit isolation without restarting Tor or closing live streams.
+        let mut current = clients.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::ptr_eq(&current, &client) {
+            *current = client.isolated_client();
+        }
+    }
     let mut up = match attempt {
         Ok(Ok(up)) => up,
         Ok(Err(e)) => {

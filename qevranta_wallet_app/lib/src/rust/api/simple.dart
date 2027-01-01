@@ -7,15 +7,27 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `apply_selection`, `balance_view`, `build_rpc`, `cache_addresses`, `clear_address_cache`, `dead_config`, `ensure_not_busy`, `ensure_route`, `network_name`, `parse_coin`, `parse_network`, `parse_swap_coin`, `put_back`, `refuse_onion_without_tor`, `server_for`, `swap_client`, `swap_key_for_wallet_coin`, `swap_to_record`, `take_wallet`, `timeout_for`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `NodeSelection`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`
+// These functions are ignored because they are not marked as `pub`: `apply_selection`, `balance_view`, `build_rpc`, `cache_addresses`, `cache_indexer`, `clear_address_cache`, `clear_indexer_cache`, `closed_wallet_err`, `dead_config`, `ensure_not_busy`, `ensure_route`, `indexer_snapshot`, `is_other_coin_default`, `lock_wallet`, `network_name`, `parse_coin`, `parse_network`, `parse_swap_coin`, `preview_send_impl`, `put_back`, `refuse_onion_without_tor`, `server_for`, `swap_client`, `swap_key_for_wallet_coin`, `swap_to_record`, `take_wallet`, `timeout_for`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `IndexerSnapshot`, `NodeSelection`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`
 
 /// Set the node the wallet talks to, and whether to route it through Tor.
 /// Refused while the wallet is busy, and refused for an onion node with Tor off.
 /// On refusal nothing changes.
 Future<String> setNode({String? url, required bool useTor}) =>
     RustLib.instance.api.crateApiSimpleSetNode(url: url, useTor: useTor);
+
+/// Where the wallet's Sapling scan reads blocks from: `true` for the Qevranta indexer
+/// (Zecnero Mainnet only, experimental), `false` for the node. Refused while the wallet is
+/// busy with a sync or send. On refusal nothing changes.
+Future<String> setSyncIndexer({required bool indexer}) =>
+    RustLib.instance.api.crateApiSimpleSetSyncIndexer(indexer: indexer);
+
+/// The user's own indexer address for the Lightwalletd source (`.onion` only, http://host:port),
+/// or an empty string for the hosted one. Refused while the wallet is busy; the address is
+/// checked before anything changes, and the saved file is only changed when the check passes.
+Future<String> setSyncIndexerUrl({required String url}) =>
+    RustLib.instance.api.crateApiSimpleSetSyncIndexerUrl(url: url);
 
 Future<String> initTor() => RustLib.instance.api.crateApiSimpleInitTor();
 
@@ -37,10 +49,28 @@ Future<String> walletNetwork() =>
 Future<bool> walletIsSyncing() =>
     RustLib.instance.api.crateApiSimpleWalletIsSyncing();
 
+/// Whether the open wallet's coin and network have a hosted indexer. False with no wallet open.
+Future<bool> syncIndexerHosted() =>
+    RustLib.instance.api.crateApiSimpleSyncIndexerHosted();
+
+/// Whether the open wallet syncs from the indexer. False while a sync or send holds the
+/// wallet out, or with no wallet open.
+Future<bool> syncIndexerOn() =>
+    RustLib.instance.api.crateApiSimpleSyncIndexerOn();
+
+/// The user's own indexer address, or an empty string for the hosted one. Local only.
+Future<String> syncIndexerUrl() =>
+    RustLib.instance.api.crateApiSimpleSyncIndexerUrl();
+
 /// The coin of the open wallet ('zecnero' | 'zcash'), read from the wallet's
 /// own authenticated header. Local only: no node call, wallet borrowed. While a
 /// sync holds the wallet out of the static, the cached coin is served instead.
 Future<String> walletCoin() => RustLib.instance.api.crateApiSimpleWalletCoin();
+
+/// The built-in onion nodes (ZMR mainnet and testnet, ZEC mainnet). Pure
+/// constants: no wallet, no node call.
+Future<List<DefaultNode>> defaultNodes() =>
+    RustLib.instance.api.crateApiSimpleDefaultNodes();
 
 Future<CreatedWallet> walletCreate({
   required String path,
@@ -98,6 +128,16 @@ Future<String> walletUnifiedAddress() =>
 Future<String> walletReceiveAddress() =>
     RustLib.instance.api.crateApiSimpleWalletReceiveAddress();
 
+/// Whether the local scan state is ready for PQ receipt testing.
+Future<bool> walletPqReceiveAvailable() =>
+    RustLib.instance.api.crateApiSimpleWalletPqReceiveAvailable();
+
+/// Issue the stable ZEC PQ address after the user accepts publicly linked payments.
+Future<String?> walletPqReceiveAddress({required bool acceptReuse}) => RustLib
+    .instance
+    .api
+    .crateApiSimpleWalletPqReceiveAddress(acceptReuse: acceptReuse);
+
 /// The wallet's transparent (P2PKH) receive address: what a mining pool pays
 /// its block rewards to. Derived from the wallet key, no node call, and the
 /// address does not change until it has been used. This is NOT a payment
@@ -136,6 +176,15 @@ Future<SendFeePreview> walletPreviewSend({
   memo: memo,
 );
 
+/// Explicit opt-in to experimental Zcash testnet PQ inputs. No memo or sweep.
+Future<SendFeePreview> walletPreviewSendPq({
+  required String to,
+  required String amount,
+}) => RustLib.instance.api.crateApiSimpleWalletPreviewSendPq(
+  to: to,
+  amount: amount,
+);
+
 /// A preview of the LARGEST amount that can be sent to `to` right now: the
 /// spendable balance minus the fee of a transaction that spends it all. The
 /// Send-Max button calls this and fills `amount` from the returned preview.
@@ -166,6 +215,19 @@ Future<WalletBalance> walletLocalBalance() =>
 
 Future<WalletBalance> walletSyncAndBalance() =>
     RustLib.instance.api.crateApiSimpleWalletSyncAndBalance();
+
+/// What the mempool's unmined transactions pay this wallet, from the indexer.
+///
+/// Transient: nothing is saved and the balance keeps counting only mined notes, so this is
+/// the "incoming, unconfirmed" line on Home. Empty when the wallet syncs from the node (the
+/// node has no mempool stream this wallet reads), and empty while the wallet is busy.
+Future<List<PendingIncomingView>> walletPendingIncoming() =>
+    RustLib.instance.api.crateApiSimpleWalletPendingIncoming();
+
+/// One transaction from the indexer, for the show-transaction screen. Read-only: nothing is
+/// saved. Refused unless the wallet syncs from the indexer. `txid` is display hex.
+Future<ShownTransactionView> walletShowTransaction({required String txid}) =>
+    RustLib.instance.api.crateApiSimpleWalletShowTransaction(txid: txid);
 
 Future<SendOutcome> walletSend({required String previewId}) =>
     RustLib.instance.api.crateApiSimpleWalletSend(previewId: previewId);
@@ -356,6 +418,32 @@ class CreatedWallet {
           birthday == other.birthday;
 }
 
+/// One built-in node: the single source the Dart node directory reads, so the
+/// onion addresses live only in the constants above.
+class DefaultNode {
+  final String network;
+  final String coin;
+  final String url;
+
+  const DefaultNode({
+    required this.network,
+    required this.coin,
+    required this.url,
+  });
+
+  @override
+  int get hashCode => network.hashCode ^ coin.hashCode ^ url.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DefaultNode &&
+          runtimeType == other.runtimeType &&
+          network == other.network &&
+          coin == other.coin &&
+          url == other.url;
+}
+
 class ExportBundle {
   final String unifiedAddress;
   final String viewingKey;
@@ -372,6 +460,45 @@ class ExportBundle {
           runtimeType == other.runtimeType &&
           unifiedAddress == other.unifiedAddress &&
           viewingKey == other.viewingKey;
+}
+
+/// A payment still in the mempool (see `Wallet::pending_incoming`): shown as unconfirmed and
+/// never added to the balance, the history or a saved state.
+class PendingIncomingView {
+  final String txid;
+  final String pool;
+  final String amount;
+
+  /// The address that was paid; empty when it cannot be written for this coin.
+  final String address;
+  final String? memo;
+
+  const PendingIncomingView({
+    required this.txid,
+    required this.pool,
+    required this.amount,
+    required this.address,
+    this.memo,
+  });
+
+  @override
+  int get hashCode =>
+      txid.hashCode ^
+      pool.hashCode ^
+      amount.hashCode ^
+      address.hashCode ^
+      memo.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PendingIncomingView &&
+          runtimeType == other.runtimeType &&
+          txid == other.txid &&
+          pool == other.pool &&
+          amount == other.amount &&
+          address == other.address &&
+          memo == other.memo;
 }
 
 class ScanProgress {
@@ -461,6 +588,36 @@ class SendOutcome {
           runtimeType == other.runtimeType &&
           txid == other.txid &&
           outcome == other.outcome;
+}
+
+class ShownTransactionView {
+  final String txid;
+
+  /// `None` while unmined.
+  final int? height;
+  final BigInt size;
+  final List<PendingIncomingView> incoming;
+
+  const ShownTransactionView({
+    required this.txid,
+    this.height,
+    required this.size,
+    required this.incoming,
+  });
+
+  @override
+  int get hashCode =>
+      txid.hashCode ^ height.hashCode ^ size.hashCode ^ incoming.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ShownTransactionView &&
+          runtimeType == other.runtimeType &&
+          txid == other.txid &&
+          height == other.height &&
+          size == other.size &&
+          incoming == other.incoming;
 }
 
 class SwapAddress {
@@ -839,6 +996,9 @@ class WalletBalance {
 
   /// Sapling funds that can no longer be spent (the Testnet after NU2).
   final String saplingFrozen;
+
+  /// Confirmed PQ transparent receipts, not spendable in the app.
+  final String pqReceived;
   final int tipHeight;
 
   const WalletBalance({
@@ -850,6 +1010,7 @@ class WalletBalance {
     required this.maturing,
     required this.shieldable,
     required this.saplingFrozen,
+    required this.pqReceived,
     required this.tipHeight,
   });
 
@@ -863,6 +1024,7 @@ class WalletBalance {
       maturing.hashCode ^
       shieldable.hashCode ^
       saplingFrozen.hashCode ^
+      pqReceived.hashCode ^
       tipHeight.hashCode;
 
   @override
@@ -878,5 +1040,6 @@ class WalletBalance {
           maturing == other.maturing &&
           shieldable == other.shieldable &&
           saplingFrozen == other.saplingFrozen &&
+          pqReceived == other.pqReceived &&
           tipHeight == other.tipHeight;
 }

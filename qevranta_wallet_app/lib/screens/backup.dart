@@ -6,6 +6,10 @@ import '../services/security.dart';
 /// Minimum length for the backup passphrase. The UI recommends much longer.
 const int kMinBackupPassphrase = 12;
 
+/// Minimum number of different characters in the backup passphrase. Must match
+/// MIN_PASSPHRASE_DISTINCT in qevranta-core/src/backup.rs.
+const int kMinBackupDistinct = 6;
+
 const Color _card = Color(0xFF1A1A22);
 
 /// Creates an encrypted backup file of the open wallet's seed.
@@ -37,6 +41,13 @@ class _BackupScreenState extends State<BackupScreen> {
     if (wp.isEmpty) return 'Enter your wallet passphrase.';
     if (bp.length < kMinBackupPassphrase) {
       return 'The backup passphrase must be at least $kMinBackupPassphrase characters.';
+    }
+    // Counts Unicode code points, as the Rust check does (chars()).
+    final distinct = bp.runes.toSet().length;
+    if (distinct < kMinBackupDistinct) {
+      return 'The backup passphrase needs at least $kMinBackupDistinct different '
+          'characters. This one has $distinct. Repeating one or two characters '
+          'is not enough, even if it is long.';
     }
     if (bp != _backupPass2.text) return 'The two backup passphrases do not match.';
     if (bp == wp) {
@@ -128,8 +139,10 @@ class _BackupScreenState extends State<BackupScreen> {
             const SizedBox(height: 8),
             Text(
               'Use a long, unique backup passphrase: several unrelated words is '
-              'best. Minimum $kMinBackupPassphrase characters. A weak passphrase '
-              'lets anyone who gets this file try to open it.',
+              'best. Minimum $kMinBackupPassphrase characters, with at least '
+              '$kMinBackupDistinct different characters (repeats such as '
+              '"Aaaaaaaaaaaaaaaaa" are refused). A weak passphrase lets anyone '
+              'who gets this file try to open it.',
               style: const TextStyle(color: Colors.white70, fontSize: 12),
             ),
             if (_err.isNotEmpty) ...[

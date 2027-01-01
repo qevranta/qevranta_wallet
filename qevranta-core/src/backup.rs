@@ -4,9 +4,10 @@
 //! seals a JSON payload with XChaCha20-Poly1305. A fixed associated-data label
 //! stops a backup being accepted as some other envelope type.
 //!
-//! On open the KDF settings are checked against the constants below. A file
-//! that asks for weaker settings is refused, so editing a backup cannot make
-//! guessing cheaper.
+//! The envelope records the KDF settings it was sealed with. On open they must
+//! be at least the floor below and under the caps, so editing a backup cannot
+//! make guessing cheaper, and a backup sealed under older settings stays readable
+//! after the defaults are raised.
 //!
 //! Pure functions only. Reading the seed out of the wallet and writing the file
 //! belong to the caller.
@@ -25,6 +26,12 @@ const M_COST: u32 = 65_536; // 64 MiB, the same KDF as the wallet and processor
 const T_COST: u32 = 3;
 const P_COST: u32 = 1;
 const MIN_PASSPHRASE_CHARS: usize = 12;
+const MIN_PASSPHRASE_DISTINCT: usize = 6;
+// Caps on what an envelope may ask for, so a hostile file cannot make open run an
+// unbounded KDF (1 GiB, 10 passes, 8 lanes).
+const MAX_M_COST: u32 = 1_048_576;
+const MAX_T_COST: u32 = 10;
+const MAX_P_COST: u32 = 8;
 
 /// What the backup protects. Only ever serialized inside the encrypted envelope.
 #[derive(Serialize, Deserialize)]
@@ -111,7 +118,13 @@ pub fn open(json: &str, passphrase: &str) -> Result<BackupPayload, String> {
     if env.format != FORMAT || env.version != VERSION {
         return Err("unsupported backup format or version".into());
     }
-    if env.kdf != "argon2id" || env.m_cost != M_COST || env.t_cost != T_COST || env.p_cost != P_COST
+    if env.kdf != "argon2id"
+        || env.m_cost < M_COST
+        || env.m_cost > MAX_M_COST
+        || env.t_cost < T_COST
+        || env.t_cost > MAX_T_COST
+        || env.p_cost < P_COST
+        || env.p_cost > MAX_P_COST
     {
         return Err("backup uses unexpected key-derivation settings".into());
     }
@@ -122,7 +135,7 @@ pub fn open(json: &str, passphrase: &str) -> Result<BackupPayload, String> {
         return Err("backup header is malformed".into());
     }
 
-    let key = derive_key(passphrase, &salt, M_COST, T_COST, P_COST)?;
+    let key = derive_key(passphrase, &salt, env.m_cost, env.t_cost, env.p_cost)?;
     let cipher = XChaCha20Poly1305::new_from_slice(&key[..])
         .map_err(|_| "internal: bad key length".to_string())?;
     let plain = Zeroizing::new(
@@ -163,6 +176,13 @@ fn check_passphrase(p: &str) -> Result<(), String> {
     if p.chars().count() < MIN_PASSPHRASE_CHARS {
         return Err(format!(
             "backup passphrase must be at least {MIN_PASSPHRASE_CHARS} characters"
+        ));
+    }
+    // A long run of one or two characters is long but not strong.
+    let distinct = p.chars().collect::<std::collections::HashSet<char>>().len();
+    if distinct < MIN_PASSPHRASE_DISTINCT {
+        return Err(format!(
+            "backup passphrase must use at least {MIN_PASSPHRASE_DISTINCT} different characters"
         ));
     }
     Ok(())
@@ -283,5 +303,10 @@ mod tests {
     #[test]
     fn short_passphrase_is_refused() {
         assert!(seal(&sample(), "short").is_err());
+    }
+
+    #[test]
+    fn repetitive_passphrase_is_refused() {
+        assert!(seal(&sample(), "aaaaaaaaaaaaaaaaaaaa").is_err());
     }
 }

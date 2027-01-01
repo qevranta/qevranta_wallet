@@ -343,6 +343,8 @@ fn tx_facts(txid: &str, v: &serde_json::Value) -> Result<TxFacts> {
         .and_then(|h| h.as_str())
         .ok_or_else(|| internal("getrawtransaction without hex"))?;
     let raw = hex::decode(hex_tx).map_err(|_| internal("getrawtransaction: bad hex"))?;
+    // The branch id is read from a v5 header and only used for pre-v5 bodies, which have
+    // no ZMR branch-dependent fields; the txid and outputs here do not depend on it.
     let tx = Transaction::read(&raw[..], BranchId::ZmrGenesis)
         .map_err(|e| internal(format!("cannot parse transaction {txid}: {e}")))?;
     if tx.txid().to_string() != txid {
@@ -1110,8 +1112,22 @@ pub struct Pst {
     pub summary: String,
 }
 
+/// Largest PST file read. A transaction is at most `MAX_TX_BYTES` (2 MB), hex-encoded and
+/// with its metadata, so a file this size is far beyond any real one.
+const MAX_PST_BYTES: u64 = 64 * 1024 * 1024;
+
 impl Pst {
     pub fn load(path: &Path) -> Result<Pst> {
+        // Size is checked before reading, so a huge file is never loaded into memory.
+        let len = std::fs::metadata(path)
+            .map_err(|e| WalletError::Io(format!("{}: {e}", path.display())))?
+            .len();
+        if len > MAX_PST_BYTES {
+            return Err(refused(format!(
+                "{} is {len} bytes, over the {MAX_PST_BYTES}-byte limit",
+                path.display()
+            )));
+        }
         let b =
             std::fs::read(path).map_err(|e| WalletError::Io(format!("{}: {e}", path.display())))?;
         let p: Pst = serde_json::from_slice(&b).map_err(|e| {
@@ -1617,7 +1633,7 @@ impl Review {
     }
 
     /// The Orchard receiver of output `i` as an Orchard-only unified address.
-    fn orchard_receiver_of(&self, i: usize) -> Option<String> {
+    fn orchard_receiver_of(&self, i: usize) -> Option<Result<String>> {
         self.orchard_receivers
             .get(i)?
             .as_ref()
@@ -1669,7 +1685,14 @@ impl Review {
         s += "  Orchard receiver, decrypted from the transaction:\n";
         s += &format!(
             "             {}\n",
-            grouped(&self.orchard_receiver_of(i).unwrap_or_default(), 13)
+            // An unencodable receiver shows as blank, never as hex.
+            grouped(
+                &self
+                    .orchard_receiver_of(i)
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default(),
+                13
+            )
         );
         s
     }
@@ -1935,7 +1958,8 @@ pub fn review(p: &Pst) -> Result<Review> {
 
     // The transaction.
     let raw = hex::decode(&p.tx).map_err(|_| tampered("transaction hex"))?;
-    let tx = Transaction::read(&raw[..], BranchId::ZmrGenesis)
+    let branch = BranchId::try_from(want).map_err(|_| internal("branch id"))?;
+    let tx = Transaction::read(&raw[..], branch)
         .map_err(|e| refused(format!("the transaction does not parse: {e}")))?;
     let mut again = vec![];
     tx.write(&mut again)?;
@@ -1975,7 +1999,7 @@ pub fn review(p: &Pst) -> Result<Review> {
         if i.script_pubkey != hex::encode(&spk) || i.redeem_script != p.multisig.redeem_script {
             return Err(refused("an input is not from the multisig address"));
         }
-        if i.value == 0 {
+        if i.value == 0 || i.value > zcash_protocol::value::MAX_MONEY {
             return Err(tampered("input value"));
         }
     }
@@ -2089,21 +2113,21 @@ pub fn review(p: &Pst) -> Result<Review> {
                 return Err(tampered("Sapling outputs"));
             }
             vb = i64::from(*b.value_balance());
-            let paid: u64 = want.iter().map(|x| x.1).sum();
+            let paid = crate::tx::sum_zat(want.iter().map(|x| x.1))?;
             // No hidden value in padding outputs: all value leaving to Sapling is accounted for.
-            if vb != -(paid as i64) {
+            if i128::from(vb) != -i128::from(paid) {
                 return Err(tampered("Sapling value balance"));
             }
             n_sapling = want.len();
         }
     }
     let orchard_part = review_orchard(p, &tx, target, &values, &spk)?;
-    let t_out: u64 = got_t.iter().map(|x| x.1).sum();
-    let fee = total_in as i64 - t_out as i64 + vb + orchard_part.value_balance;
-    if fee < 0 || fee as u64 != p.fee {
+    let t_out = crate::tx::sum_zat(got_t.iter().map(|x| x.1))?;
+    let fee = i128::from(total_in) - i128::from(t_out) + i128::from(vb) + i128::from(orchard_part.value_balance);
+    if fee < 0 || fee != i128::from(p.fee) {
         return Err(tampered("fee"));
     }
-    let fee = fee as u64;
+    let fee = p.fee;
     let t_sizes: Vec<usize> = got_t.iter().map(|(s, _)| 8 + 1 + s.len()).collect();
     let min_fee = zip317_fee(
         network,
@@ -2305,8 +2329,8 @@ fn review_orchard(
         return Err(tampered("Orchard outputs"));
     }
     let value_balance = i64::from(*b.value_balance());
-    let paid: u64 = want.iter().map(|w| w.2).sum();
-    if value_balance != -(paid as i64) {
+    let paid = crate::tx::sum_zat(want.iter().map(|w| w.2))?;
+    if i128::from(value_balance) != -i128::from(paid) {
         return Err(tampered("Orchard value balance"));
     }
     b.verify_proof(orchard_verifying_key(version.circuit_version()))
@@ -2399,6 +2423,7 @@ pub fn sign(p: &mut Pst, sk: &SecretKey) -> Result<usize> {
 pub fn combine(a: &Pst, b: &Pst) -> Result<Pst> {
     review(a)?;
     review(b)?;
+    // Compare without signatures and summary; `strip` clones once per side.
     let strip = |p: &Pst| {
         let mut c = p.clone();
         for i in &mut c.inputs {
@@ -2473,9 +2498,15 @@ pub fn finalize(p: &Pst) -> Result<Final> {
     let ms =
         Multisig::parse(&hex::decode(&p.multisig.redeem_script).map_err(|_| internal("hex"))?)?;
     let raw = hex::decode(&p.tx).map_err(|_| internal("hex"))?;
-    let tx =
-        Transaction::read(&raw[..], BranchId::ZmrGenesis).map_err(|e| internal(e.to_string()))?;
-    let t = tx.transparent_bundle().expect("checked in review");
+    // `review` checked that the file's branch id is the one for the creation block.
+    let branch = BranchId::try_from(
+        u32::from_str_radix(&p.branch_id, 16).map_err(|_| internal("branch id"))?,
+    )
+    .map_err(|_| internal("branch id"))?;
+    let tx = Transaction::read(&raw[..], branch).map_err(|e| internal(e.to_string()))?;
+    let t = tx
+        .transparent_bundle()
+        .ok_or_else(|| internal("no transparent bundle"))?;
     let mut script_sigs = vec![];
     for (i, inp) in p.inputs.iter().enumerate() {
         let sigs = signatures_in_order(&r.pubkeys, &inp.signatures, r.m as usize);
@@ -2516,7 +2547,7 @@ pub fn finalize(p: &Pst) -> Result<Final> {
     final_tx.write(&mut out)?;
 
     // Re-read and check: txid, inputs, outputs and fee unchanged; scripts evaluate.
-    let back = Transaction::read(&out[..], BranchId::ZmrGenesis)
+    let back = Transaction::read(&out[..], branch)
         .map_err(|e| internal(format!("final transaction does not parse: {e}")))?;
     if back.txid().to_string() != p.txid {
         return Err(internal("the txid changed when adding signatures"));
@@ -2524,7 +2555,7 @@ pub fn finalize(p: &Pst) -> Result<Final> {
     let bt = back
         .transparent_bundle()
         .ok_or_else(|| internal("no transparent bundle"))?;
-    let t_out: u64 = bt.vout().iter().map(|o| o.value().into_u64()).sum();
+    let t_out = crate::tx::sum_zat(bt.vout().iter().map(|o| o.value().into_u64()))?;
     let vb: i64 = back
         .sapling_bundle()
         .map(|b| i64::from(*b.value_balance()))
@@ -2533,8 +2564,8 @@ pub fn finalize(p: &Pst) -> Result<Final> {
             .orchard_bundle()
             .map(|b| i64::from(*b.value_balance()))
             .unwrap_or(0);
-    let fee = r.total_in as i64 - t_out as i64 + vb;
-    if fee != r.fee as i64 || fee as u64 != p.fee || r.fee > FEE_CAP {
+    let fee = i128::from(r.total_in) - i128::from(t_out) + i128::from(vb);
+    if fee != i128::from(r.fee) || fee != i128::from(p.fee) || r.fee > FEE_CAP {
         return Err(internal("fee changed when adding signatures"));
     }
     let flags = zcash_script::interpreter::Flags::P2SH

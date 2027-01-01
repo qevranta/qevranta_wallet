@@ -1,10 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["qevranta-core"]
+members = ["qevranta-core", "qevranta-lightwalletd"]
 
-# Consensus constants (branch IDs, the N1/N3 and nu prefixes, coin type 8733)
-# come from the vendored zcash crates. The wallet library and the desktop app
-# both depend on these patches, so they must stay here.
 [patch.crates-io]
 zcash_protocol = { path = "vendor/zcash_protocol" }
 zcash_primitives = { path = "vendor/zcash_primitives" }
@@ -16,13 +13,14 @@ qevranta-wallet = { path = "qevranta-wallet" }
 [profile.release]
 strip = true
 
-# Debug builds run at opt-level 1, so sync stays usable while testing. Zcash
-# proving code is very slow at opt-level 0.
+# Lift debug builds out of the pathological opt-level 0. Zcash crypto
+# (Halo2, Orchard, Sapling) is 20-50x slower unoptimized; opt-level 1 keeps
+# debug symbols/iteration loop while making sync actually usable when testing
+# via `flutter build windows --debug`.
 [profile.dev]
 opt-level = 1
 
 [profile.dev.package.argon2]
 opt-level = 3
-
 [profile.dev.package.blake2]
 opt-level = 3

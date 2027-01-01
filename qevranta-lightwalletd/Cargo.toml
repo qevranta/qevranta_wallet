@@ -1,0 +1,38 @@
+[package]
+name = "qevranta-lightwalletd"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Blocking lightwalletd (CompactTxStreamer) gRPC client for the Qevranta wallet"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "qevranta_lightwalletd"
+path = "src/lib.rs"
+
+# Wire types only. This crate speaks `cash.z.wallet.sdk.rpc` and hands raw
+# CompactBlock/TreeState values upward. It deliberately does NOT depend on
+# qevranta-wallet or on any zcash_* crate: it must not drag a zcash_primitives
+# pin into the workspace patch set.
+[dependencies]
+tonic = { version = "0.12", default-features = false, features = ["transport", "codegen", "prost"] }
+prost = "0.13"
+# The async runtime is internal: a current-thread runtime created on the
+# caller's thread, entered per call, so a Dart FFI thread never blocks across
+# an async boundary.
+tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
+# SOCKS5 connector for reaching the indexer over Tor (.onion). hyper-util's
+# SocksV5 sends the destination host as a SOCKS5 domain name, so the .onion is
+# resolved by Tor, never locally.
+hyper-util = { version = "0.1", features = ["client-legacy"] }
+
+[build-dependencies]
+tonic-build = "0.12"
+# protoc comes from the vendored crate, not the machine, so the build works
+# anywhere (the Zolar-Cash core repo does the same). Falls back to a system
+# protoc if the vendored binary is unavailable.
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+hex = "0.4"

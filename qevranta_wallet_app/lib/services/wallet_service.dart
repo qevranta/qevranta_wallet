@@ -30,6 +30,20 @@ class KillswitchException implements Exception {
   String toString() => message;
 }
 
+/// Thrown by `scanProgress` while a sync holds the wallet and has no live progress yet. The
+/// bridge reports it as the plain text `wallet is syncing`; this type is what callers match on.
+class ScanBusyException implements Exception {
+  const ScanBusyException();
+
+  @override
+  String toString() => 'wallet is syncing';
+}
+
+/// The active sync is backing off before opening a fresh connection.
+class SyncReconnectingException implements Exception {
+  const SyncReconnectingException();
+}
+
 /// True when a node URL is an onion address. Such a node works only through Tor.
 /// Delegates to [isOnionHost], which parses the URL and tests the host suffix
 /// instead of matching '.onion' anywhere in the string.
@@ -100,7 +114,7 @@ class WalletService {
         _busyRefusal = true;
         return 'The wallet is busy right now. Try again when it is idle.';
       }
-      debugPrint('configureNode failed: $raw');
+      if (kDebugMode) debugPrint('configureNode failed: $raw');
       return 'Could not apply the node setting.';
     }
   }
@@ -213,7 +227,7 @@ class WalletService {
       unawaited(reapplyWhenConnected());
       return true;
     } catch (e) {
-      debugPrint('startTor failed: $e');
+      if (kDebugMode) debugPrint('startTor failed: $e');
       _configError = 'Tor did not start';
       return false;
     }
@@ -270,7 +284,7 @@ class WalletService {
     try {
       await stageDatadir();
     } catch (e) {
-      debugPrint('stageDatadir failed: $e');
+      if (kDebugMode) debugPrint('stageDatadir failed: $e');
       _configError = 'data directory unavailable';
       return;
     }
@@ -284,7 +298,7 @@ class WalletService {
       try {
         await startTor();
       } catch (e) {
-        debugPrint('startTor failed: $e');
+        if (kDebugMode) debugPrint('startTor failed: $e');
         _configError = 'Tor did not start';
         return;
       }
@@ -319,14 +333,14 @@ class WalletService {
       } catch (e) {
         // Routing is already on and the saved setting is still off, so the
         // killswitch blocks until this is saved.
-        debugPrint('NodeStore.save failed: $e');
+        if (kDebugMode) debugPrint('NodeStore.save failed: $e');
         return 'Could not save the Tor setting, so traffic stays blocked.';
       }
       _configError = null;
       try {
         await startTor();
       } catch (e) {
-        debugPrint('startTor failed: $e');
+        if (kDebugMode) debugPrint('startTor failed: $e');
         _configError = 'Tor did not start';
         return 'Tor did not start.';
       }
@@ -337,7 +351,7 @@ class WalletService {
     try {
       NodeStore.save(NodeConfig(url: cfg.url, useTor: false));
     } catch (e) {
-      debugPrint('NodeStore.save failed: $e');
+      if (kDebugMode) debugPrint('NodeStore.save failed: $e');
       return 'Could not save the Tor setting, so Tor stays on.';
     }
     final err = await _applyRust(url: cfg.url, useTor: false);
@@ -390,7 +404,7 @@ class WalletService {
     try {
       NodeStore.save(NodeConfig(url: node, useTor: cfg.useTor));
     } catch (e) {
-      debugPrint('NodeStore.save failed: $e');
+      if (kDebugMode) debugPrint('NodeStore.save failed: $e');
       return 'Node applied for this session, but not saved.';
     }
     return null;
@@ -499,10 +513,56 @@ class WalletService {
   /// True while a long operation (sync/send/shield) holds the wallet. Local.
   static Future<bool> isSyncing() async => walletIsSyncing();
 
+  /// Whether the open wallet's coin and network has a hosted indexer. False with no wallet.
+  static Future<bool> syncIndexerHosted() async => rust.syncIndexerHosted();
+
+  /// Whether the open wallet syncs from the indexer rather than the node.
+  static Future<bool> syncIndexerOn() async => rust.syncIndexerOn();
+
+  /// The user's own indexer address, or '' for the hosted one. Local, no network.
+  static Future<String> syncIndexerUrl() async => rust.syncIndexerUrl();
+
+  /// Payments still in the mempool, read from the indexer (a few seconds of stream).
+  /// Transient: nothing is saved, the balance and the history keep counting only mined
+  /// notes. Empty when the wallet syncs from the node, or when the read fails.
+  static Future<List<PendingIncomingView>> pendingIncoming() async {
+    try {
+      return await walletPendingIncoming();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Switches the sync source and saves it. Returns a message on refusal, or null.
+  static Future<String?> setSyncIndexer(bool on) async {
+    try {
+      await rust.setSyncIndexer(indexer: on);
+      return null;
+    } catch (e) {
+      return '$e';
+    }
+  }
+
+  /// Sets the user's own indexer address (`.onion`, http://host:port), or returns to the
+  /// hosted one when [url] is empty. Returns a message on refusal, or null.
+  static Future<String?> setSyncIndexerUrl(String url) async {
+    try {
+      await rust.setSyncIndexerUrl(url: url.trim());
+      return null;
+    } catch (e) {
+      return '$e';
+    }
+  }
+
   static Future<String> unifiedAddress() => walletUnifiedAddress();
 
   /// A fresh unified receive address (per payment). Local, no network.
   static Future<String> receiveAddress() => walletReceiveAddress();
+
+  static Future<bool> pqReceiveAvailable() => walletPqReceiveAvailable();
+
+  static Future<String?> pqReceiveAddress({required bool acceptReuse}) =>
+      walletPqReceiveAddress(acceptReuse: acceptReuse);
 
   /// The transparent P2PKH receive address mining pools pay block rewards
   /// to. Mined coins only - never for payments between people. Local, no
@@ -515,7 +575,17 @@ class WalletService {
     return walletSyncAndBalance();
   }
 
-  static Future<ScanProgress> scanProgress() => walletScanProgress();
+  static Future<ScanProgress> scanProgress() async {
+    try {
+      return await walletScanProgress();
+    } catch (e) {
+      if (e.toString() == 'sync reconnecting') {
+        throw const SyncReconnectingException();
+      }
+      if (e.toString() == 'wallet is syncing') throw const ScanBusyException();
+      rethrow;
+    }
+  }
 
   static Future<SyncState> syncState() => walletSyncState();
 
@@ -540,6 +610,12 @@ class WalletService {
     String? memo,
   }) =>
       walletPreviewSend(to: to, amount: amount, memo: memo);
+
+  static Future<SendFeePreview> previewSendPq({
+    required String to,
+    required String amount,
+  }) =>
+      walletPreviewSendPq(to: to, amount: amount);
 
   /// A preview of the LARGEST amount that can be sent to `to` right now
   /// (spendable minus fee). The Send-Max button fills from the returned
@@ -598,12 +674,16 @@ class WalletService {
     return walletShieldToIronwood();
   }
 
-  /// Confirm the wallet passphrase (desktop send re-authentication). Fails closed.
-  static Future<bool> verifyPassphrase(String passphrase) async {
+  /// Confirms the wallet passphrase (desktop send and node-change re-authentication).
+  /// Returns null when it matches, or a message for the user when it does not or the
+  /// check itself failed. Fails closed: a failed check is never a match.
+  static Future<String?> verifyPassphrase(String passphrase) async {
     try {
-      return await walletVerifyPassphrase(passphrase: passphrase);
-    } catch (_) {
-      return false;
+      final ok = await walletVerifyPassphrase(passphrase: passphrase);
+      return ok ? null : 'Wrong wallet passphrase.';
+    } catch (e) {
+      if (kDebugMode) debugPrint('verifyPassphrase failed: $e');
+      return 'The passphrase could not be checked: $e';
     }
   }
 

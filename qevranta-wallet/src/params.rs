@@ -1,13 +1,13 @@
 //! Zecnero consensus parameters as the wallet needs them.
 //!
 //! Sources (zecnerod tree, checked 2026-09-24):
-//! - Branch ID `0x01524D5A` ("ZMR\x01"), used as `BranchId::Nu6`:
+//! - Branch ID `0x01524D5A` ("ZMR\x01"), `BranchId::ZmrGenesis`:
 //!   `zecnerod/vendor/zcash_protocol/src/consensus.rs` (`TryFrom<u32> for BranchId`) and
 //!   `zecnerod/zebra-chain/src/parameters/network_upgrade.rs` (`CONSENSUS_BRANCH_IDS`).
 //! - Activation: Overwinter..NU6 all at height 1 on Mainnet and Testnet
 //!   (`zebra-chain/src/parameters/network_upgrade.rs`, `TESTNET_ACTIVATION_HEIGHTS`), so
-//!   every non-genesis transaction is v5. NU1 (`0x02524D5A`, `BranchId::Nu6_2`) is active on
-//!   the Testnet from `TESTNET_NU1_HEIGHT` and NU2 (`0x03524D5A`, `BranchId::Nu6_3`) from
+//!   every non-genesis transaction is v5. NU1 (`0x02524D5A`, `BranchId::ZmrNu1`) is active on
+//!   the Testnet from `TESTNET_NU1_HEIGHT` and NU2 (`0x03524D5A`, `BranchId::ZmrNu2`) from
 //!   `TESTNET_NU2_HEIGHT`. Mainnet's schedule is Zecnero's own: NU1 and NU2 active from
 //!   height 1 (spec A.6), no NU7. The branch id is always
 //!   `branch_id_for(network, height)`, never a fixed number.
@@ -117,10 +117,16 @@ pub fn is_coin_branch(coin: ZcashCoin, id: u32) -> bool {
                 | BranchId::Nu6_1
                 | BranchId::Nu6_2
                 | BranchId::Nu6_3
-                | BranchId::Nu7)
+                | BranchId::Nu7
+                | BranchId::Nu8)
         ),
     }
 }
+/// ZIP 273 outputs are recognized only on ZEC starting at NU8.
+pub(crate) fn pq_active(coin: ZcashCoin, network: Network, height: u32) -> bool {
+    coin == ZcashCoin::Zcash && branch_id_for(coin, network, height) == BranchId::Nu8
+}
+
 /// SLIP-44 coin type for Zecnero Mainnet (hardened: 0x8000221D).
 pub const MAINNET_COIN_TYPE: u32 = 8733;
 
@@ -191,6 +197,8 @@ impl Network {
     /// as unassigned in SLIP-44. zecnerod's vendored `constants/mainnet.rs` `COIN_TYPE` holds the
     /// same value, and `check_linked_constants` refuses a build where the two differ. Testnet
     /// and Regtest: 1, read from the vendored constants.
+    /// ZMR only: on Mainnet this is ZMR's 8733. A ZEC wallet must ask
+    /// [`ZcashParams::coin_type`] instead, which knows the coin.
     pub fn coin_type(&self) -> u32 {
         match self {
             Network::Mainnet => MAINNET_COIN_TYPE,
@@ -292,11 +300,8 @@ impl Network {
     /// The `chain` field a node of `coin` reports in `getblockchaininfo`. Both coins
     /// report "main" on Mainnet and "test" on Testnet/Regtest, so the chain name alone
     /// does not identify the coin; the genesis hash does (see [`genesis_hash_for`]).
-    pub fn node_chain_name_for(&self, coin: ZcashCoin) -> &'static str {
-        match coin {
-            ZcashCoin::Zecnero => self.node_chain_name(),
-            ZcashCoin::Zcash => self.node_chain_name(),
-        }
+    pub fn node_chain_name_for(&self, _coin: ZcashCoin) -> &'static str {
+        self.node_chain_name()
     }
 
     /// The hash of block 0 of `coin` on this network, where the project pins one.
@@ -645,8 +650,8 @@ impl CoinPolicy {
     pub fn expiry_for(&self, target: u32, transparent_outputs: bool) -> Option<u32> {
         let mut expiry = target.saturating_add(self.expiry_delta(target));
         let branch = branch_id_for(self.coin, self.network, target);
-        if let Some(h) =
-            (target + 1..=expiry).find(|h| branch_id_for(self.coin, self.network, *h) != branch)
+        if let Some(h) = (target.saturating_add(1)..=expiry)
+            .find(|h| branch_id_for(self.coin, self.network, *h) != branch)
         {
             expiry = h - 1;
         }
@@ -928,20 +933,12 @@ pub fn check_linked_constants() -> Result<(), WalletError> {
 ///   built just before the upgrade expires instead of being mined after it.
 ///
 /// Returns `None` when no valid expiry exists (transparent outputs at or after activation).
-#[deprecated(note = "Zecnero only; use CoinPolicy::expiry_for")]
-pub fn expiry_for(network: Network, target: u32, transparent_outputs: bool) -> Option<u32> {
-    CoinPolicy::new(ZcashCoin::Zecnero, network).expiry_for(target, transparent_outputs)
-}
 
 /// `expiry` (from [`expiry_for`]) for a transaction with a Sapling Spend or Output built for
 /// block `target`, capped below [`Network::orchard_only_height`] so that it expires instead of
 /// being refused there. On the Testnet and Regtest NU2 also changes the branch id, so
 /// `expiry_for` caps it already; this keeps the rule where Orchard only starts without a new
 /// branch id. `None` from that height on: no Sapling at all. API v4.4.
-#[deprecated(note = "Zecnero only; use CoinPolicy::sapling_expiry")]
-pub fn sapling_expiry(network: Network, target: u32, expiry: u32) -> Option<u32> {
-    CoinPolicy::new(ZcashCoin::Zecnero, network).sapling_expiry(target, expiry)
-}
 
 /// Refuses a build whose Zecnero Mainnet schedule does not start under NU2: Mainnet launches
 /// with NU1 and NU2 active from height 1, and the branch in effect there is NU2's (Zecnero spec
@@ -1011,6 +1008,8 @@ const KNOWN_UPGRADES: &[NetworkUpgrade] = &[
     NetworkUpgrade::Nu6_1,
     NetworkUpgrade::Nu6_2,
     NetworkUpgrade::Nu6_3,
+    NetworkUpgrade::Nu7,
+    NetworkUpgrade::Nu8,
 ];
 
 /// The consensus branch ids this build signs with on `network` for `coin`: each with the
@@ -1074,6 +1073,7 @@ pub fn upgrade_name(coin: ZcashCoin, id: u32) -> Option<&'static str> {
             0x5437_f330 => Some("NU6.2"),
             0x37a5_165b => Some("NU6.3"),
             0x7719_0ad9 => Some("NU7"),
+            0x42e1_3092 => Some("NU8"),
             _ => None,
         },
     }

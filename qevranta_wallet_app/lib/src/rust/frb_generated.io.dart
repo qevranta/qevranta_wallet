@@ -46,6 +46,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CreatedWallet dco_decode_created_wallet(dynamic raw);
 
   @protected
+  DefaultNode dco_decode_default_node(dynamic raw);
+
+  @protected
   ExportBundle dco_decode_export_bundle(dynamic raw);
 
   @protected
@@ -56,6 +59,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
+
+  @protected
+  List<DefaultNode> dco_decode_list_default_node(dynamic raw);
+
+  @protected
+  List<PendingIncomingView> dco_decode_list_pending_incoming_view(dynamic raw);
 
   @protected
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
@@ -91,6 +100,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
 
   @protected
+  PendingIncomingView dco_decode_pending_incoming_view(dynamic raw);
+
+  @protected
   ScanProgress dco_decode_scan_progress(dynamic raw);
 
   @protected
@@ -98,6 +110,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SendOutcome dco_decode_send_outcome(dynamic raw);
+
+  @protected
+  ShownTransactionView dco_decode_shown_transaction_view(dynamic raw);
 
   @protected
   SwapAddress dco_decode_swap_address(dynamic raw);
@@ -163,6 +178,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CreatedWallet sse_decode_created_wallet(SseDeserializer deserializer);
 
   @protected
+  DefaultNode sse_decode_default_node(SseDeserializer deserializer);
+
+  @protected
   ExportBundle sse_decode_export_bundle(SseDeserializer deserializer);
 
   @protected
@@ -173,6 +191,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
+
+  @protected
+  List<DefaultNode> sse_decode_list_default_node(SseDeserializer deserializer);
+
+  @protected
+  List<PendingIncomingView> sse_decode_list_pending_incoming_view(
+    SseDeserializer deserializer,
+  );
 
   @protected
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
@@ -216,6 +242,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
+  PendingIncomingView sse_decode_pending_incoming_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ScanProgress sse_decode_scan_progress(SseDeserializer deserializer);
 
   @protected
@@ -223,6 +254,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SendOutcome sse_decode_send_outcome(SseDeserializer deserializer);
+
+  @protected
+  ShownTransactionView sse_decode_shown_transaction_view(
+    SseDeserializer deserializer,
+  );
 
   @protected
   SwapAddress sse_decode_swap_address(SseDeserializer deserializer);
@@ -298,6 +334,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_created_wallet(CreatedWallet self, SseSerializer serializer);
 
   @protected
+  void sse_encode_default_node(DefaultNode self, SseSerializer serializer);
+
+  @protected
   void sse_encode_export_bundle(ExportBundle self, SseSerializer serializer);
 
   @protected
@@ -308,6 +347,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_default_node(
+    List<DefaultNode> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_pending_incoming_view(
+    List<PendingIncomingView> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_prim_u_8_strict(
@@ -364,6 +415,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_pending_incoming_view(
+    PendingIncomingView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_scan_progress(ScanProgress self, SseSerializer serializer);
 
   @protected
@@ -374,6 +431,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_send_outcome(SendOutcome self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_shown_transaction_view(
+    ShownTransactionView self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_swap_address(SwapAddress self, SseSerializer serializer);

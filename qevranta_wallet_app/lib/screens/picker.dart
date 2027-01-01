@@ -243,8 +243,10 @@ class _PickerScreenState extends State<PickerScreen> {
       // wallet, so removing the partial file loses nothing.
       AppPaths.deleteWalletFiles(path);
       WalletStore.remove(path);
-      _refresh();
-      if (mounted) _snack('Restore failed: $e');
+      if (mounted) {
+        _refresh();
+        _snack('Restore failed: $e');
+      }
     }
   }
 

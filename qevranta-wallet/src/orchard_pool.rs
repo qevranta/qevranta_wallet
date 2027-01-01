@@ -130,6 +130,86 @@ pub struct UnifiedReceivers {
     pub sapling: Option<sapling::PaymentAddress>,
     pub p2pkh: Option<[u8; 20]>,
     pub p2sh: Option<[u8; 20]>,
+    /// The post-quantum P2SH receiver (ZIP 273, typecode 0x04, ZEC Revision 2 `tu`
+    /// addresses). The wallet cannot spend it yet, so a sender must not pay it.
+    pub pq_p2sh: Option<unified::PqP2shReceiver>,
+}
+
+/// The Revision 2 unified-address HRPs of a ZEC network: `tu` (transparent-including,
+/// the only one with a PQ receiver) and `zu` (shielded-only). ZMR has no Revision 2
+/// addresses and gets none of this work. `None` for ZMR and for ZEC Regtest (which the
+/// wallet does not support; its HRPs are not in the constants).
+fn r2_address_hrps(coin: ZcashCoin, network: Network) -> Option<(&'static str, &'static str)> {
+    if coin != ZcashCoin::Zcash {
+        return None;
+    }
+    Some(match network {
+        Network::Mainnet => (
+            zcash_address::constants::mainnet::HRP_UNIFIED_ADDRESS_R2_TI,
+            zcash_address::constants::mainnet::HRP_UNIFIED_ADDRESS_R2,
+        ),
+        Network::Testnet => (
+            zcash_address::constants::testnet::HRP_UNIFIED_ADDRESS_R2_TI,
+            zcash_address::constants::testnet::HRP_UNIFIED_ADDRESS_R2,
+        ),
+        Network::Regtest => (
+            zcash_address::constants::regtest::HRP_UNIFIED_ADDRESS_R2_TI,
+            zcash_address::constants::regtest::HRP_UNIFIED_ADDRESS_R2,
+        ),
+    })
+}
+
+/// Decodes a Revision 2 ZEC address of `network` (HRP `tu` or `zu`) and returns its
+/// receivers. `Ok(None)`: not an R2 address of this network (the caller falls through).
+/// A `tu`/`zu` string that fails to decode is `InvalidAddress` with the parser's reason
+/// (for example a PQ receiver beside a P2PKH one).
+fn decode_r2_address(
+    coin: ZcashCoin,
+    network: Network,
+    s: &str,
+) -> Result<Option<UnifiedReceivers>> {
+    let Some((ti, sh)) = r2_address_hrps(coin, network) else {
+        return Ok(None);
+    };
+    let lower = s.to_ascii_lowercase();
+    let hrp = if lower.strip_prefix(ti).is_some_and(|r| r.starts_with('1')) {
+        ti
+    } else if lower.strip_prefix(sh).is_some_and(|r| r.starts_with('1')) {
+        sh
+    } else {
+        return Ok(None);
+    };
+    let (_revision, ua) = unified::Address::decode_with_hrp(hrp, s)
+        .map_err(|e| WalletError::InvalidAddress(format!("{s}: {e}")))?;
+    assert_eq!(ua.revision(), unified::Revision::R2);
+    let mut r = UnifiedReceivers {
+        orchard: None,
+        sapling: None,
+        p2pkh: None,
+        p2sh: None,
+        pq_p2sh: None,
+    };
+    for item in ua.items() {
+        match item {
+            unified::Receiver::Orchard(b) => {
+                r.orchard = Some(
+                    Option::from(Address::from_raw_address_bytes(&b)).ok_or_else(|| {
+                        WalletError::InvalidAddress(format!("{s}: invalid Orchard receiver"))
+                    })?,
+                )
+            }
+            unified::Receiver::Sapling(b) => {
+                r.sapling = Some(sapling::PaymentAddress::from_bytes(&b).ok_or_else(|| {
+                    WalletError::InvalidAddress(format!("{s}: invalid Sapling receiver"))
+                })?)
+            }
+            unified::Receiver::P2pkh(h) => r.p2pkh = Some(h),
+            unified::Receiver::P2sh(h) => r.p2sh = Some(h),
+            unified::Receiver::PqP2sh(p) => r.pq_p2sh = Some(p),
+            unified::Receiver::Unknown { .. } => {}
+        }
+    }
+    Ok(Some(r))
 }
 
 /// Decodes a unified address of `coin` on `network`. `Ok(None)`: not a unified address at
@@ -155,6 +235,7 @@ pub fn decode_unified(
             sapling: None,
             p2pkh: None,
             p2sh: None,
+            pq_p2sh: None,
         };
         for item in ua.items() {
             match item {
@@ -172,23 +253,39 @@ pub fn decode_unified(
                 }
                 unified::Receiver::P2pkh(h) => r.p2pkh = Some(h),
                 unified::Receiver::P2sh(h) => r.p2sh = Some(h),
-                // Qevranta: a post-quantum P2SH receiver has no field in
-                // `UnifiedReceivers` yet; ignore it rather than mis-report it
-                // as the legacy P2SH receiver.
-                unified::Receiver::PqP2sh(_) => {}
+                // A Revision 0 address with a PQ receiver decodes in the crate (ZIP 273
+                // accepts it beside Orchard) but is never produced; report the receiver
+                // rather than dropping it.
+                unified::Receiver::PqP2sh(p) => r.pq_p2sh = Some(p),
                 unified::Receiver::Unknown { .. } => {}
             }
         }
         return Ok(Some(r));
     }
+    if let Some(r) = decode_r2_address(coin, network, s)? {
+        return Ok(Some(r));
+    }
+    // Revision 2 ZEC addresses (`tu` with a PQ receiver, `zu` for shielded-only) use an HRP
+    // the R0 decode above does not know; for ZMR (no R2 addresses) they are the wrong coin
+    // and fall through to the refusal below.
     // Another ZMR network's unified address (nu/nutest/nuregtest under the
     // wrong network): refuse by name. Longest HRP first, so a nutest1... is
     // Testnet before Mainnet's shorter nu would match.
+    // ZEC has no Regtest network, so Regtest is skipped for it: its mirror HRPs are the
+    // Testnet ones and would misreport a Testnet address as Regtest.
     let lower_cross = s.to_ascii_lowercase();
-    for other in [Network::Regtest, Network::Testnet, Network::Mainnet] {
-        if other != network
-            && lower_cross.starts_with(ZcashParams::new(coin, other).hrp_unified_address())
-        {
+    let networks: &[Network] = if coin == ZcashCoin::Zecnero {
+        &[Network::Regtest, Network::Testnet, Network::Mainnet]
+    } else {
+        &[Network::Testnet, Network::Mainnet]
+    };
+    for &other in networks {
+        // Full HRP, then the separator: `u` must not match `utest1...` as a prefix.
+        let hrp = ZcashParams::new(coin, other).hrp_unified_address();
+        let is_hrp = lower_cross
+            .strip_prefix(hrp)
+            .is_some_and(|rest| rest.starts_with('1'));
+        if other != network && is_hrp {
             let found = match other {
                 Network::Mainnet => "Mainnet",
                 Network::Testnet => "Testnet",
@@ -208,13 +305,22 @@ pub fn decode_unified(
     // network's and falls through to the library decode for the report below.
     if coin == ZcashCoin::Zecnero {
         let lower_zcash = s.to_ascii_lowercase();
-        if lower_zcash.starts_with("u1")
-            || lower_zcash.starts_with("utest1")
-            || lower_zcash.starts_with("uregtest1")
-        {
-            return Err(WalletError::InvalidAddress(format!(
-                "{s} is a Zcash unified address; Zecnero unified addresses start with nu1 (Mainnet), nutest1 or nuregtest1"
-            )));
+        for (hrp, what) in [
+            ("tu", "a Zcash Revision 2 unified address"),
+            ("zu", "a Zcash Revision 2 unified address"),
+            ("tutest", "a Zcash Revision 2 unified address"),
+            ("zutest", "a Zcash Revision 2 unified address"),
+            ("turegtest", "a Zcash Revision 2 unified address"),
+            ("zuregtest", "a Zcash Revision 2 unified address"),
+            ("u", "a Zcash unified address"),
+            ("utest", "a Zcash unified address"),
+            ("uregtest", "a Zcash unified address"),
+        ] {
+            if lower_zcash.strip_prefix(hrp).is_some_and(|r| r.starts_with('1')) {
+                return Err(WalletError::InvalidAddress(format!(
+                    "{s} is {what}; Zecnero unified addresses start with nu1 (Mainnet), nutest1 or nuregtest1"
+                )));
+            }
         }
     }
     let (net, _revision, ua) = match unified::Address::decode(s) {
@@ -251,6 +357,7 @@ pub fn decode_unified(
         sapling: None,
         p2pkh: None,
         p2sh: None,
+        pq_p2sh: None,
     };
     for item in ua.items() {
         match item {
@@ -268,8 +375,7 @@ pub fn decode_unified(
             }
             unified::Receiver::P2pkh(h) => r.p2pkh = Some(h),
             unified::Receiver::P2sh(h) => r.p2sh = Some(h),
-            // Qevranta: see decode_unified above -- no PqP2sh field yet.
-            unified::Receiver::PqP2sh(_) => {}
+            unified::Receiver::PqP2sh(p) => r.pq_p2sh = Some(p),
             unified::Receiver::Unknown { .. } => {}
         }
     }
@@ -277,9 +383,42 @@ pub fn decode_unified(
 }
 
 /// A unified address with only this Orchard receiver (for showing Orchard recipients).
-pub fn encode_orchard_only(coin: ZcashCoin, network: Network, a: &Address) -> String {
+/// Errors rather than falling back to hex: hex must never be shown as an address.
+pub fn encode_orchard_only(coin: ZcashCoin, network: Network, a: &Address) -> Result<String> {
     encode_unified(coin, network, a, None, None)
-        .unwrap_or_else(|_| hex::encode(a.to_raw_address_bytes()))
+}
+
+/// A ZEC Revision 2 (`tu`) unified address carrying an optional Orchard receiver and the
+/// post-quantum P2SH receiver of the list at index `j`: `PqP2shReceivers::get(j)` is
+/// the receiver of the address at that diversifier index, and no such address exists
+/// at or beyond the end of the list (`None`). Callers issuing an address must omit
+/// Orchard if the same Orchard receiver was ever displayed in another address (ZIP 333).
+/// Fails for ZMR. A Sapling receiver is not permitted beside a PQ one (ZIP 273).
+pub fn encode_pq_unified(
+    coin: ZcashCoin,
+    network: Network,
+    orchard: Option<&Address>,
+    sapling: Option<&sapling::PaymentAddress>,
+    pq_receivers: &unified::PqP2shReceivers,
+    j: usize,
+) -> Result<String> {
+    let (ti, _) = r2_address_hrps(coin, network)
+        .ok_or_else(|| WalletError::InvalidAddress("post-quantum receivers are ZEC Revision 2 addresses only".into()))?;
+    let pq = pq_receivers.get(j).ok_or_else(|| {
+        WalletError::InvalidAddress(format!("no post-quantum receiver at index {j}"))
+    })?;
+    if sapling.is_some() {
+        return Err(WalletError::InvalidAddress(
+            "a Sapling receiver is not permitted beside a post-quantum P2SH receiver".into(),
+        ));
+    }
+    let mut items = vec![unified::Uitem::Data(unified::Receiver::PqP2sh(pq))];
+    if let Some(orchard) = orchard {
+        items.push(unified::Uitem::Data(unified::Receiver::Orchard(orchard.to_raw_address_bytes())));
+    }
+    let ua = unified::Address::try_from_items(unified::Revision::R2, items)
+        .map_err(|e| WalletError::InvalidAddress(format!("unified address: {e}")))?;
+    Ok(ua.encode_with_hrp(ti))
 }
 
 // ----------------------------------------------------------------------------- notes
@@ -411,7 +550,7 @@ pub fn ironwood_witness_hex(w: &IronwoodWitness) -> String {
 
 pub fn tree_hex(t: &OrchardTree) -> String {
     let mut v = vec![];
-    write_commitment_tree(t, &mut v).expect("vec write");
+    write_commitment_tree(t, &mut v).expect("writing to a Vec cannot fail");
     hex::encode(v)
 }
 
@@ -422,7 +561,7 @@ pub fn tree_from_hex(s: &str) -> Result<OrchardTree> {
 
 pub fn witness_hex(w: &OrchardWitness) -> String {
     let mut v = vec![];
-    write_incremental_witness(w, &mut v).expect("vec write");
+    write_incremental_witness(w, &mut v).expect("writing to a Vec cannot fail");
     hex::encode(v)
 }
 
@@ -552,6 +691,100 @@ mod tests {
             decode_unified(ZEC, Network::Mainnet, &zmr),
             Err(WalletError::InvalidAddress(_)) | Ok(None)
         ));
+    }
+
+    /// A ZEC Revision 2 (`tu`) unified address with the Orchard receiver and a
+    /// post-quantum P2SH receiver (ZIP 273, Bonsai scheme): decode keeps the receiver,
+    /// stays on the R0 path (Orchard, Sapling) unchanged, and re-encodes to `tu`.
+    #[test]
+    fn zcash_r2_pq_p2sh_address_roundtrip() {
+        use zcash_address::unified::{PqP2shReceiver, PqScheme, Uitem};
+        let seed = [7u8; 64];
+        let o = OrchardKeys::from_seed(ZEC, Network::Mainnet, &seed).unwrap();
+        let oa = o.address(0).unwrap();
+        // The commitment of the ZIP 273 worked example (no real key).
+        let pq = PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x11; 32]);
+        let ua = unified::Address::try_from_items(
+            unified::Revision::R2,
+            vec![
+                Uitem::Data(unified::Receiver::Orchard(oa.to_raw_address_bytes())),
+                Uitem::Data(unified::Receiver::PqP2sh(pq)),
+            ],
+        )
+        .unwrap();
+        let s = ua.encode_with_hrp("tu");
+        assert!(s.starts_with("tu1"), "{s}");
+        let r = decode_unified(ZEC, Network::Mainnet, &s).unwrap().unwrap();
+        assert_eq!(r.orchard, Some(oa));
+        assert_eq!(r.sapling, None);
+        assert_eq!(r.p2pkh, None);
+        assert_eq!(r.p2sh, None);
+        assert_eq!(r.pq_p2sh, Some(pq));
+        assert_eq!(r.pq_p2sh.unwrap().scheme(), PqScheme::BONSAI);
+        assert_eq!(r.pq_p2sh.unwrap().commitment(), &[0x11; 32]);
+        // Not a Testnet address and not a ZMR address; ZMR has no R2 addresses.
+        assert!(matches!(
+            decode_unified(ZEC, Network::Testnet, &s),
+            Ok(None) | Err(WalletError::WrongNetwork { .. })
+        ));
+        assert!(matches!(
+            decode_unified(ZMR, Network::Mainnet, &s),
+            Err(WalletError::InvalidAddress(_)) | Ok(None)
+        ));
+        // Testnet `tutest` form decodes there and not on Mainnet.
+        let ut = ua.encode_with_hrp("tutest");
+        assert!(ut.starts_with("tutest1"), "{ut}");
+        let r = decode_unified(ZEC, Network::Testnet, &ut).unwrap().unwrap();
+        assert_eq!(r.pq_p2sh, Some(pq));
+        assert!(matches!(
+            decode_unified(ZEC, Network::Mainnet, &ut),
+            Err(WalletError::WrongNetwork { .. }) | Ok(None)
+        ));
+        // A transmitted `zu` address carrying the PQ receiver is refused (a `zu`
+        // address must not hold a transparent receiver).
+        let forged = ua.encode_with_hrp("zu");
+        assert!(matches!(
+            decode_unified(ZEC, Network::Mainnet, &forged),
+            Err(WalletError::InvalidAddress(_))
+        ));
+    }
+
+    /// ZIP 273: a post-quantum P2SH receiver is refused beside a P2PKH or Sapling
+    /// receiver, and beside a P2SH receiver; the decoder's error, not a dropped field.
+    #[test]
+    fn r2_pq_p2sh_beside_p2pkh_or_sapling_is_refused() {
+        use zcash_address::unified::{PqP2shReceiver, PqP2shReceivers, PqScheme, Uitem};
+        let seed = [7u8; 64];
+        let o = OrchardKeys::from_seed(ZEC, Network::Mainnet, &seed).unwrap();
+        let oa = o.address(0).unwrap();
+        let pq = PqP2shReceivers::from_receivers(&[PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x22; 32])])
+            .unwrap();
+        // Encoding helper: Orchard + PQ at index 0.
+        let s = encode_pq_unified(ZEC, Network::Mainnet, Some(&oa), None, &pq, 0).unwrap();
+        assert!(s.starts_with("tu1"), "{s}");
+        let r = decode_unified(ZEC, Network::Mainnet, &s).unwrap().unwrap();
+        assert_eq!(r.pq_p2sh, Some(pq.get(0).unwrap()));
+        // No receiver at or beyond the end of the list.
+        assert!(matches!(
+            encode_pq_unified(ZEC, Network::Mainnet, Some(&oa), None, &pq, 1),
+            Err(WalletError::InvalidAddress(_))
+        ));
+        // Refused: for ZMR (no R2 addresses; `tu` is not a ZMR HRP).
+        assert!(matches!(
+            encode_pq_unified(ZMR, Network::Mainnet, Some(&oa), None, &pq, 0),
+            Err(WalletError::InvalidAddress(_))
+        ));
+        // A tu string that holds Orchard + PQ + P2PKH does not come out of the
+        // helper; build the items and check the crate refuses it on encode.
+        let bad = unified::Address::try_from_items(
+            unified::Revision::R2,
+            vec![
+                Uitem::Data(unified::Receiver::Orchard(oa.to_raw_address_bytes())),
+                Uitem::Data(unified::Receiver::PqP2sh(pq.get(0).unwrap())),
+                Uitem::Data(unified::Receiver::P2pkh([3; 20])),
+            ],
+        );
+        assert!(bad.is_err(), "Orchard + PQ + P2PKH must be refused");
     }
 
     /// An Ironwood note (V3) survives the record round-trip: its version is

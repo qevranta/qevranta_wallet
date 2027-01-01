@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../services/clipboard_guard.dart';
 import '../services/device_lock.dart';
 import '../services/wallet_service.dart';
 import 'lock_overlay.dart';
@@ -56,7 +57,9 @@ class _LockShellState extends State<LockShell> {
     final locked = DeviceLock.instance.locked;
     if (locked && !_wasLocked) {
       FocusManager.instance.primaryFocus?.unfocus();
-      unawaited(WalletService.close());
+      unawaited(ClipboardGuard.clearNow());
+      // A failed close must not surface as an unhandled async error on the lock path.
+      unawaited(WalletService.close().catchError((_) => ''));
       WidgetsBinding.instance.addPostFrameCallback((_) {
         widget.navigatorKey.currentState?.popUntil((r) => r.isFirst);
       });

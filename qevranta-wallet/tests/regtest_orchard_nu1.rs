@@ -134,7 +134,7 @@ fn regtest_orchard_only_from_nu1() {
     // 3. Before NU1, a unified address with only an Orchard receiver is refused, as a send
     // and as part of a batch.
     let ok = OrchardKeys::from_seed(qevranta_wallet::params::ZcashCoin::Zecnero, Network::Regtest, &[7u8; 32]).unwrap();
-    let orchard_only = encode_orchard_only(qevranta_wallet::params::ZcashCoin::Zecnero, Network::Regtest, &ok.address(0).unwrap());
+    let orchard_only = encode_orchard_only(qevranta_wallet::params::ZcashCoin::Zecnero, Network::Regtest, &ok.address(0).unwrap()).unwrap();
     let e = m
         .preview_send_shielded(&orchard_only, 10_000_000, None)
         .unwrap_err();

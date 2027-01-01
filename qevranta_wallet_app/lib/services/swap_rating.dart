@@ -162,16 +162,17 @@ SwapRating rateExchange({
   int? insurance,
 }) {
   final own = providerGrades[partner.trim().toLowerCase()];
-  if (own != null) {
-    return combineGrade(
-        kyc: own.kyc,
-        privacy: own.privacy,
-        spread: own.spread,
-        note: 'Our grade  |  KYC ${own.kyc}  privacy ${own.privacy}  spread ${own.spread}');
-  }
+  if (own != null) return _ownGrade(own);
   return gradeFromTrocador(
       kycrating: kycrating, logpolicy: logpolicy, waste: waste, insurance: insurance);
 }
+
+/// Our own published grade, as a rating (the same text for partners and providers).
+SwapRating _ownGrade(SwapGrade own) => combineGrade(
+    kyc: own.kyc,
+    privacy: own.privacy,
+    spread: own.spread,
+    note: 'Our grade  |  KYC ${own.kyc}  privacy ${own.privacy}  spread ${own.spread}');
 
 /// The top [n] partner exchanges from a provider offer, in provider order
 /// (Trocador already ranks them). Each carries its own rating.
@@ -218,13 +219,7 @@ SwapRating rateOffer({
   required List<SwapExchangeOffer> exchanges,
 }) {
   final own = providerGrades[provider.trim().toLowerCase()];
-  if (own != null) {
-    return combineGrade(
-        kyc: own.kyc,
-        privacy: own.privacy,
-        spread: own.spread,
-        note: 'Our grade  |  KYC ${own.kyc}  privacy ${own.privacy}  spread ${own.spread}');
-  }
+  if (own != null) return _ownGrade(own);
   if (exchanges.isEmpty) return SwapRating.unknown;
   return rateExchange(
     partner: exchanges.first.exchange,

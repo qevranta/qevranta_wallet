@@ -72,15 +72,13 @@ struct FileRepr {
     ciphertext: String,
 }
 
+/// Largest wallet file read: a wallet with a long history is far below this.
+const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
 fn kdf_defaults() -> (u32, u32, u32) {
-    // Tests may lower the cost; production files always record what was used. Only test and
-    // debug builds read the variable, so a release build always writes the full cost.
-    //
-    // ZWALLET_TEST_FAST_KDF=1 in a debug build writes files at the 8 MiB / t=1 cost. Those
-    // files still open (the header records the parameters) but are weak: never point a debug
-    // build at a real wallet, and never share a file it wrote.
-    let fast_env = cfg!(debug_assertions) && std::env::var_os("ZWALLET_TEST_FAST_KDF").is_some();
-    if cfg!(test) || fast_env {
+    // Tests may lower the cost; production files always record what was used. The lowered
+    // cost applies only under `cfg(test)`, so no environment variable can weaken a wallet file.
+    if cfg!(test) {
         (8 * 1024, 1, 1)
     } else {
         (64 * 1024, 3, 1)
@@ -94,7 +92,7 @@ fn derive_key(passphrase: &str, kdf: &KdfParams) -> Result<Zeroizing<[u8; 32]>> 
             kdf.alg
         )));
     }
-    if kdf.m_cost_kib < 8 * 1024 || kdf.t_cost < 1 {
+    if kdf.m_cost_kib < 8 * 1024 || kdf.t_cost < 1 || kdf.p_cost < 1 {
         return Err(WalletError::CorruptWalletFile(
             "kdf parameters too weak".into(),
         ));
@@ -102,6 +100,9 @@ fn derive_key(passphrase: &str, kdf: &KdfParams) -> Result<Zeroizing<[u8; 32]>> 
     let salt = B64
         .decode(&kdf.salt)
         .map_err(|_| WalletError::CorruptWalletFile("bad salt".into()))?;
+    if salt.len() < 16 {
+        return Err(WalletError::CorruptWalletFile("salt is too short".into()));
+    }
     let params = Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32))
         .map_err(|e| WalletError::CorruptWalletFile(e.to_string()))?;
     let mut key = Zeroizing::new([0u8; 32]);
@@ -185,12 +186,47 @@ pub(crate) fn write_encrypted_as_for(
     plaintext: &[u8],
     version: u32,
 ) -> Result<()> {
+    let (m, t, p) = kdf_defaults();
+    write_encrypted_with(path, coin, network, passphrase, plaintext, version, (m, t, p))
+}
+
+/// As [`write_encrypted`] with explicit Argon2id settings. Test-only: it lets a test write a
+/// file below the current defaults, which the production path never does.
+#[cfg(test)]
+pub(crate) fn write_encrypted_with_kdf_for_test(
+    path: &Path,
+    network: Network,
+    passphrase: &str,
+    plaintext: &[u8],
+    m: u32,
+    t: u32,
+    p: u32,
+) -> Result<()> {
+    write_encrypted_with(
+        path,
+        ZcashCoin::Zecnero,
+        network,
+        passphrase,
+        plaintext,
+        VERSION,
+        (m, t, p),
+    )
+}
+
+fn write_encrypted_with(
+    path: &Path,
+    coin: ZcashCoin,
+    network: Network,
+    passphrase: &str,
+    plaintext: &[u8],
+    version: u32,
+    (m, t, p): (u32, u32, u32),
+) -> Result<()> {
     let mut rng = rand::rngs::OsRng;
     let mut salt = [0u8; 16];
     rng.fill_bytes(&mut salt);
     let mut nonce = [0u8; 24];
     rng.fill_bytes(&mut nonce);
-    let (m, t, p) = kdf_defaults();
     let header = Header {
         format: FORMAT.into(),
         version,
@@ -244,6 +280,19 @@ pub fn read_encrypted_full(
     path: &Path,
     passphrase: &str,
 ) -> Result<(ZcashCoin, Network, u32, Zeroizing<Vec<u8>>)> {
+    // Size is checked before reading, so a huge or hostile file is never loaded into memory.
+    let len = match fs::metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(WalletError::FileNotFound(path.to_path_buf()))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if len > MAX_FILE_BYTES {
+        return Err(WalletError::CorruptWalletFile(format!(
+            "file is {len} bytes, over the {MAX_FILE_BYTES}-byte limit"
+        )));
+    }
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -283,30 +332,73 @@ pub fn read_encrypted_full(
     Ok((repr.header.coin, repr.header.network, repr.header.version, Zeroizing::new(pt)))
 }
 
+/// The Argon2id settings recorded in the header of the wallet file at `path`. Only the
+/// header is parsed: nothing is decrypted.
+pub fn file_kdf(path: &Path) -> Result<KdfParams> {
+    let bytes = fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => WalletError::FileNotFound(path.to_path_buf()),
+        _ => e.into(),
+    })?;
+    let repr: FileRepr = serde_json::from_slice(&bytes)
+        .map_err(|e| WalletError::CorruptWalletFile(e.to_string()))?;
+    Ok(repr.header.kdf)
+}
+
+/// True when a file's recorded KDF settings are below what new files are written with.
+/// Such a file is re-sealed on unlock so it moves to the current settings.
+pub fn kdf_below_current(kdf: &KdfParams) -> bool {
+    let (m, t, p) = kdf_defaults();
+    kdf.m_cost_kib < m || kdf.t_cost < t || kdf.p_cost < p
+}
+
+/// Whether `passphrase` derives the key of the wallet file at `path`: the check runs the
+/// file's own Argon2id parameters and the AEAD open, so a wrong guess costs the full KDF,
+/// and the decrypted payload is dropped (zeroized) at once.
+pub fn verify_passphrase(path: &Path, passphrase: &str) -> Result<bool> {
+    match read_encrypted_full(path, passphrase) {
+        Ok(_) => Ok(true),
+        Err(WalletError::WrongPassphrase) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Takes an exclusive, non-blocking lock on `<wallet>.lock` next to the wallet file. The lock
 /// is released when the returned file is dropped (or the process dies). Only one Wallet (GUI,
 /// CLI, any process) can have a given wallet file open at a time.
 pub fn lock_wallet(path: &Path) -> Result<fs::File> {
     use fs2::FileExt;
-    if let Some(dir) = path.parent() {
-        if !dir.as_os_str().is_empty() {
-            fs::create_dir_all(dir)?;
-        }
+    let lock = lock_path(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A planted symlink at the lock name is refused, so the lock cannot be redirected to
+        // (or make the wallet open) a file somewhere else.
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
+    let f = opts.open(&lock)?;
+    f.try_lock_exclusive()
+        .map_err(|_| WalletError::WalletInUse(path.to_path_buf()))?;
+    Ok(f)
+}
+
+/// `<wallet>.lock` in the wallet's real directory. The directory is resolved through any
+/// symlinks first, so two paths that name the same directory always lock the same file.
+fn lock_path(path: &Path) -> Result<PathBuf> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => {
+            fs::create_dir_all(d)?;
+            fs::canonicalize(d)?
+        }
+        _ => PathBuf::from("."),
+    };
     let mut name = path
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_default();
     name.push(".lock");
-    let f = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_file_name(name))?;
-    f.try_lock_exclusive()
-        .map_err(|_| WalletError::WalletInUse(path.to_path_buf()))?;
-    Ok(f)
+    Ok(dir.join(name))
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -314,11 +406,27 @@ fn tmp_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_os_string())
         .unwrap_or_default();
-    name.push(format!(".tmp{}", std::process::id()));
+    // The PID alone can repeat across processes (containers, sandboxes), so a random suffix
+    // is added. The temp file is created exclusively, so a collision fails instead of
+    // overwriting another writer's file.
+    let mut salt = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let hex: String = salt.iter().map(|b| format!("{b:02x}")).collect();
+    name.push(format!(".tmp{}-{hex}", std::process::id()));
     path.with_file_name(name)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests set this to make the next `atomic_write` on this thread fail before touching disk.
+    pub(crate) static FAIL_NEXT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_WRITE.with(|f| f.replace(false)) {
+        return Err(WalletError::Internal("injected write failure".into()));
+    }
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             fs::create_dir_all(dir)?;
@@ -327,7 +435,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = tmp_path(path);
     {
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        // create_new: fails if the name exists (a symlink included), never follows it.
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -480,6 +589,20 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    /// A symlink planted at the lock name must not be followed: the lock is refused, and the
+    /// file it points to is not opened or changed.
+    #[cfg(unix)]
+    #[test]
+    fn lock_refuses_a_symlink_at_the_lock_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("w.wallet");
+        let target = dir.path().join("elsewhere");
+        fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("w.wallet.lock")).unwrap();
+        assert!(lock_wallet(&p).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
     }
 
     /// A file written before the coin field existed (versions 1 and 2) must still open: its

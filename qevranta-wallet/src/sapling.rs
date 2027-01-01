@@ -1,17 +1,18 @@
 //! Sapling: ZIP-32 keys, full-node note scanning, witnesses, and Groth16 parameters.
 //!
-//! Scanning reads whole blocks from the node (`getblock <h> 0`), so there is no
-//! light-wallet server and the node never learns which outputs are the wallet's: every
+//! Scanning reads whole blocks from the scan's [`crate::chain::ChainSource`]: the node
+//! (`getblock <h> 0`) or a lightwalletd indexer, so there is no
+//! light-wallet server and the source never learns which outputs are the wallet's: every
 //! block from the wallet's birthday is downloaded, and trial decryption happens here.
 //! For every Sapling output in chain order the note commitment is appended to the
 //! wallet's copy of the Sapling commitment tree and to every witness the wallet holds;
 //! outputs that decrypt with the wallet's external or internal IVK become notes with a
 //! fresh witness. Spends are recognized by nullifier.
 //!
-//! Blocks are fetched in JSON-RPC batches by a prefetch thread while the previous batch
-//! is decrypted. Each block's hash is computed from its header (SHA256d of the full
-//! header, spec "Block ID") and its previous-block hash must match the block before it,
-//! so no `getblockhash` call is needed per block.
+//! Blocks are fetched in batches by a prefetch thread while the previous batch is
+//! decrypted. Each block's hash is computed from its header (SHA256d of the full header,
+//! spec "Block ID") and its previous-block hash must match the block before it, so no
+//! `getblockhash` call is needed per block.
 //!
 //! Reorgs: the state after each of the last `REORG_DEPTH + 1` blocks below the node's tip
 //! is kept, with the block hash. If the node's hash at the scanned height differs, the
@@ -43,10 +44,10 @@ use zcash_primitives::transaction::Transaction;
 use zcash_protocol::consensus::{BranchId, NetworkConstants};
 use zip32::{AccountId, ChildIndex, Scope};
 
+use crate::chain::{ChainBlock, ChainSource};
 use crate::error::{Result, WalletError};
 use crate::orchard_pool::{OrchardNoteRec, OrchardTree, OrchardWitness};
 use crate::params::{Network, ZcashCoin, ZcashParams};
-use crate::rpc::Rpc;
 use crate::viewkey::ViewingKeys;
 use orchard::tree::MerkleHashOrchard;
 
@@ -230,20 +231,20 @@ fn rseed_hex(r: &Rseed) -> String {
     hex::encode(v)
 }
 
-fn tree_hex(t: &Tree) -> String {
+pub(crate) fn tree_hex(t: &Tree) -> String {
     let mut v = vec![];
-    write_commitment_tree(t, &mut v).expect("vec write");
+    write_commitment_tree(t, &mut v).expect("writing to a Vec cannot fail");
     hex::encode(v)
 }
 
-fn tree_from_hex(s: &str) -> Result<Tree> {
+pub(crate) fn tree_from_hex(s: &str) -> Result<Tree> {
     let b = hex::decode(s).map_err(|_| corrupt("tree"))?;
     read_commitment_tree::<Node, _, 32>(&b[..]).map_err(|_| corrupt("tree"))
 }
 
 fn witness_hex(w: &Witness) -> String {
     let mut v = vec![];
-    write_incremental_witness(w, &mut v).expect("vec write");
+    write_incremental_witness(w, &mut v).expect("writing to a Vec cannot fail");
     hex::encode(v)
 }
 
@@ -268,6 +269,18 @@ pub struct ScanPoint {
     pub ironwood_tree: String,
     #[serde(default)]
     pub ironwood_notes: Vec<OrchardNoteRec>,
+    /// None in checkpoints made without PQ tracking (including older files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pq_coins: Option<Vec<PqCoin>>,
+    /// False in checkpoints written before confirmed PQ activity was recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) pq_history: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PqCoin {
+    pub(crate) outpoint: crate::compact::PqOutPoint,
+    pub(crate) value: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -392,6 +405,58 @@ pub struct TxInfo {
     /// Ironwood value balance (positive: value leaving the Ironwood pool). NU6.3.
     #[serde(default)]
     pub ironwood_value_balance: i64,
+    /// Seen through a lightwalletd compact block: the shielded value balances are not in a
+    /// compact block, so this transaction's fee is unknown (`None`), not zero.
+    #[serde(default)]
+    pub compact: bool,
+    /// PQ effects attributed by the scanner. Raw transaction records only supply the fee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<PqActivity>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PqActivity {
+    pub(crate) received: u64,
+    pub(crate) spent: u64,
+    pub(crate) fee: Option<u64>,
+}
+
+impl PqActivity {
+    fn involves_wallet(&self) -> bool {
+        self.received != 0 || self.spent != 0
+    }
+}
+
+impl TxInfo {
+    fn with_pq_activity(mut self, mut activity: PqActivity) -> Self {
+        if activity.involves_wallet() {
+            activity.fee = self.pq.as_ref().and_then(|pq| pq.fee);
+            self.pq = Some(activity);
+        }
+        self
+    }
+
+    /// A transaction seen through a compact block: only what the indexer serves (txid,
+    /// height, time). No value balance, no memo, no transparent legs: the wallet keeps it
+    /// as history and leaves the fee unknown rather than reporting a wrong one.
+    pub(crate) fn compact(txid: String, height: u32, time: u32) -> TxInfo {
+        TxInfo {
+            txid,
+            height: Some(height),
+            time: Some(i64::from(time)),
+            coinbase: false,
+            inputs: vec![],
+            outputs: vec![],
+            sapling_spends: 0,
+            sapling_value_balance: 0,
+            sent_to: vec![],
+            orchard_actions: 0,
+            orchard_value_balance: 0,
+            ironwood_value_balance: 0,
+            compact: true,
+            pq: None,
+        }
+    }
 }
 
 /// The transparent address a standard output script pays, if it is P2PKH or P2SH.
@@ -440,11 +505,15 @@ pub fn tx_info_view(
     time: Option<i64>,
     keys: &ViewingKeys,
 ) -> TxInfo {
-    let (mut inputs, mut outputs, mut coinbase) = (vec![], vec![], false);
+    let (mut inputs, mut outputs, mut coinbase) = (vec![], vec![], tx.coinbase_bundle().is_some());
+    let mut pq = None;
     if let Some(b) = tx.transparent_bundle() {
+        if !b.pq_inputs().is_empty() || !b.pq_outputs().is_empty() {
+            pq = Some(PqActivity { fee: tx.fee_amount().map(u64::from), ..Default::default() });
+        }
         // zcash_transparent 0.13 moved `is_coinbase()` out; the definition is
         // the one zcashd uses: exactly one input whose prevout is null.
-        coinbase = matches!(b.vin(), [i] if *i.prevout() == zcash_transparent::bundle::OutPoint::NULL);
+        coinbase |= matches!(b.vin(), [i] if *i.prevout() == zcash_transparent::bundle::OutPoint::NULL);
         if !coinbase {
             for i in b.vin() {
                 let mut h = *i.prevout().hash();
@@ -484,7 +553,10 @@ pub fn tx_info_view(
             if v == 0 || keys.orchard_index_of(&addr).is_some() {
                 continue;
             }
-            sent_to.push((crate::orchard_pool::encode_orchard_only(coin, network, &addr), v));
+            // Skipped when it cannot be encoded: no hex is ever shown as an address.
+            if let Ok(s) = crate::orchard_pool::encode_orchard_only(coin, network, &addr) {
+                sent_to.push((s, v));
+            }
         }
     }
     // Ironwood is a second Orchard-protocol pool: its own value balance, and its outputs are
@@ -500,7 +572,9 @@ pub fn tx_info_view(
             if v == 0 || keys.orchard_index_of(&addr).is_some() {
                 continue;
             }
-            sent_to.push((crate::orchard_pool::encode_orchard_only(coin, network, &addr), v));
+            if let Ok(s) = crate::orchard_pool::encode_orchard_only(coin, network, &addr) {
+                sent_to.push((s, v));
+            }
         }
     }
     TxInfo {
@@ -516,6 +590,8 @@ pub fn tx_info_view(
         orchard_actions,
         orchard_value_balance,
         ironwood_value_balance,
+        compact: false,
+        pq,
     }
 }
 
@@ -557,6 +633,9 @@ pub fn parse_block_at(
     r.read_exact(&mut hdr)
         .map_err(|_| WalletError::Internal("short block".into()))?;
     let sol = read_compact(&mut r)?;
+    if sol > r.len() as u64 {
+        return Err(WalletError::Internal("short block".into()));
+    }
     let mut skip = vec![0u8; sol as usize];
     r.read_exact(&mut skip)
         .map_err(|_| WalletError::Internal("short block".into()))?;
@@ -602,6 +681,9 @@ pub fn parse_block(raw: &[u8]) -> Result<(BlockHeader, Vec<Transaction>)> {
     r.read_exact(&mut hdr)
         .map_err(|_| WalletError::Internal("short block".into()))?;
     let sol = read_compact(&mut r)?;
+    if sol > r.len() as u64 {
+        return Err(WalletError::Internal("short block".into()));
+    }
     let mut skip = vec![0u8; sol as usize];
     r.read_exact(&mut skip)
         .map_err(|_| WalletError::Internal("short block".into()))?;
@@ -665,96 +747,31 @@ fn read_compact(r: &mut &[u8]) -> Result<u64> {
     })
 }
 
-/// Initial tree state before block `birthday` (the node's `z_gettreestate` at
-/// `birthday - 1`).
-fn initial_point(rpc: &Rpc, birthday: u32) -> Result<ScanPoint> {
-    let h = birthday - 1;
-    let v = rpc.call("z_gettreestate", serde_json::json!([h.to_string()]))?;
-    let state = v
-        .pointer("/sapling/commitments/finalState")
-        .and_then(|s| s.as_str())
-        .unwrap_or("000000");
-    let tree = tree_from_hex(state)?;
-    // Cross-check the root the node reports.
-    if let Some(root) = v
-        .pointer("/sapling/commitments/finalRoot")
-        .and_then(|s| s.as_str())
-    {
-        let mut ours = [0u8; 32];
-        ours.copy_from_slice(&tree.root().to_bytes());
-        ours.reverse();
-        if hex::encode(ours) != root {
-            return Err(WalletError::Internal(format!(
-                "tree root mismatch at {h}: node {root}"
-            )));
-        }
-    }
-    // Orchard: zecnerod leaves `finalState` out while the tree is empty.
-    let ostate = v
-        .pointer("/orchard/commitments/finalState")
-        .and_then(|s| s.as_str())
-        .unwrap_or("000000");
-    let otree = crate::orchard_pool::tree_from_hex(ostate)?;
-    if let Some(root) = v
-        .pointer("/orchard/commitments/finalRoot")
-        .and_then(|s| s.as_str())
-    {
-        if crate::orchard_pool::root_rpc_hex(&otree) != root {
-            return Err(WalletError::Internal(format!(
-                "Orchard tree root mismatch at {h}: node {root}"
-            )));
-        }
-    }
-    // Ironwood (NU6.3): a separate tree with the Orchard frontier encoding. The node
-    // leaves the `ironwood` section out while the pool is empty (before NU6.3, or a
-    // chain on which the pool is still empty), so a missing section is the empty tree.
-    let is_rpc_owned = v.get("ironwood").is_some();
-    let idefault;
-    let istate = if is_rpc_owned {
-        v.pointer("/ironwood/commitments/finalState")
-            .and_then(|s| s.as_str())
-            .unwrap_or("000000")
-    } else {
-        idefault = crate::orchard_pool::ironwood_tree_hex(
-            &crate::orchard_pool::IronwoodTree::empty(),
-        );
-        idefault.as_str()
-    };
-    let itree = crate::orchard_pool::ironwood_tree_from_hex(istate)?;
-    if let Some(root) = v
-        .pointer("/ironwood/commitments/finalRoot")
-        .and_then(|s| s.as_str())
-    {
-        // Orchard's finalRoot is the root bytes as serialized (`root_rpc_hex`); the
-        // Ironwood pool is the same tree type, so it prints the same way.
-        if crate::orchard_pool::root_rpc_hex(&itree) != root {
-            return Err(WalletError::Internal(format!(
-                "Ironwood tree root mismatch at {h}: node {root}"
-            )));
-        }
+/// Initial tree state before block `birthday`: `birthday.max(1) - 1` from the source.
+fn initial_point(source: &dyn ChainSource, birthday: u32) -> Result<ScanPoint> {
+    // A birthday of 0 comes only from a damaged wallet file; start at block 1 as `new` does.
+    let h = birthday.max(1) - 1;
+    let ts = source.tree_state(h)?;
+    // A source that grabbed another height's state would seed every tree wrong.
+    if ts.height != h {
+        return Err(WalletError::Internal(format!(
+            "tree state for block {} asked at {h}",
+            ts.height
+        )));
     }
     Ok(ScanPoint {
         height: h,
-        block_hash: rpc.block_hash(h)?,
-        tree: tree_hex(&tree),
+        block_hash: ts.hash.unwrap_or_default(),
+        tree: ts.sapling,
         notes: vec![],
-        orchard_tree: crate::orchard_pool::tree_hex(&otree),
+        orchard_tree: ts.orchard,
         orchard_notes: vec![],
-        ironwood_tree: crate::orchard_pool::ironwood_tree_hex(&itree),
+        ironwood_tree: ts.ironwood,
         ironwood_notes: vec![],
+        pq_coins: None,
+        pq_history: false,
     })
 }
-
-/// Blocks per `getblock` batch when the node is on a fast link.
-const BLOCK_BATCH: u32 = 20;
-/// Blocks per `getblock` batch when the node is reached through a SOCKS proxy (Tor).
-/// A Zcash block is ~1-2 MB of hex and a Tor circuit is slow, so a batch stays small
-/// enough that one request completes comfortably inside the 120 s onion timeout. The
-/// connection is reused between batches (see `Rpc::new`), so the circuit dial is paid
-/// once, not per batch.
-const BLOCK_BATCH_PROXIED: u32 = 8;
-
-type FetchedBatch = Result<Vec<(u32, Vec<u8>)>>;
 
 /// Brings `state` up to `tip`, handling reorgs up to REORG_DEPTH. With a `budget` the scan
 /// stops after about that long (`done` is then false) with `state` consistent at the last
@@ -767,7 +784,7 @@ pub fn scan(
     network: Network,
     dfvk: &DiversifiableFullViewingKey,
     ofvk: &orchard::keys::FullViewingKey,
-    rpc: &Rpc,
+    source: &dyn ChainSource,
     tip: u32,
     progress: &ScanProgress,
     budget: Option<Duration>,
@@ -777,7 +794,7 @@ pub fn scan(
         coin,
         network,
         &ViewingKeys::full(dfvk.clone(), ofvk.clone()),
-        rpc,
+        source,
         tip,
         progress,
         budget,
@@ -787,13 +804,17 @@ pub fn scan(
 /// As [`scan`], with whatever viewing keys the wallet has (API v4.2). With incoming viewing
 /// keys only the external scope is decrypted and no nullifier is known, so spends are not
 /// seen (the notes' `nullifier` is empty).
+///
+/// The blocks come from `source` ([`crate::chain::FullNodeSource`] for the node, the
+/// lightwalletd source); everything the scan checks against is built from
+/// them and from the wallet's own state.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_view(
     state: &mut SaplingState,
     coin: ZcashCoin,
     network: Network,
     keys: &ViewingKeys,
-    rpc: &Rpc,
+    source: &dyn ChainSource,
     tip: u32,
     progress: &ScanProgress,
     budget: Option<Duration>,
@@ -808,9 +829,6 @@ pub fn scan_view(
             state.birthday
         )));
     }
-    if state.tip.is_none() {
-        state.tip = Some(initial_point(rpc, state.birthday)?);
-    }
     // A node further behind than any reorg can reach is lagging (still syncing, or cut
     // off from its peers), not on another chain: keep our state and wait for it.
     let scanned = state.tip.as_ref().map(|t| t.height).unwrap_or(0);
@@ -819,10 +837,31 @@ pub fn scan_view(
             "the node is at block {tip}, more than {REORG_DEPTH} blocks behind this wallet (block {scanned})"
         )));
     }
-    // Reorg check: walk back until our recorded hash matches the node's.
+    let watch_pq = coin == ZcashCoin::Zcash && keys.pq_receivers.is_some();
+    if watch_pq && crate::params::pq_active(coin, network, tip) && !source.includes_pq() {
+        return Err(WalletError::Internal("the block source does not supply PQ transparent effects".into()));
+    }
+    // Older checkpoints may have skipped PQ payments or tracked only the unspent set.
+    // Replay from the birthday so spent outputs can be attributed to confirmed activity.
+    let needs_pq_replay = watch_pq && state.tip.as_ref().is_some_and(|p| {
+        p.height >= state.birthday && (p.pq_coins.is_none() || !p.pq_history)
+            && crate::params::pq_active(coin, network, p.height)
+    });
+    if state.tip.is_none() || needs_pq_replay {
+        let point = initial_point(source, state.birthday)?;
+        if needs_pq_replay {
+            state.history.clear();
+            state.txs.clear();
+            state.note_blocks.clear();
+        }
+        state.tip = Some(point);
+    }
+    // Reorg check: walk back until our recorded block is on the source's chain. The node
+    // answers per height (`getblockhash`); lightwalletd has no per-height lookup, so a
+    // source without one is checked through the next block's prevHash (`chain::links_to`).
     loop {
         let cur = state.tip.as_ref().expect("set");
-        if cur.height > tip || rpc.block_hash(cur.height)? != cur.block_hash {
+        if cur.height > tip || !crate::chain::links_to(source, cur.height, &cur.block_hash, tip)? {
             let from = cur.height;
             match state.history.pop_back() {
                 Some(prev) => {
@@ -884,12 +923,12 @@ pub fn scan_view(
             .iter()
             .map(|n| {
                 if n.spent_in.is_none() {
-                    n.witness().ok()
+                    n.witness().map(Some)
                 } else {
-                    None
+                    Ok(None)
                 }
             })
-            .collect(),
+            .collect::<Result<Vec<_>>>()?,
         notes: cur.notes,
         otree: crate::orchard_pool::tree_from_hex(&cur.orchard_tree)?,
         owitnesses: cur
@@ -921,6 +960,7 @@ pub fn scan_view(
             })
             .collect::<Result<Vec<_>>>()?,
         inotes: cur.ironwood_notes,
+        pq_coins: watch_pq.then(|| cur.pq_coins.unwrap_or_default()),
         new_txs: vec![],
         new_blocks: vec![],
         last: (cur.height, cur.block_hash),
@@ -928,49 +968,77 @@ pub fn scan_view(
     };
 
     let stop = AtomicBool::new(false);
-    let batch = if rpc.config().is_proxied() {
-        BLOCK_BATCH_PROXIED
-    } else {
-        BLOCK_BATCH
-    };
+    let batch = source.batch_hint().max(1);
     let outcome: Result<()> = std::thread::scope(|s| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<FetchedBatch>(3);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<ChainBlock>>(3);
         let stop = &stop;
         s.spawn(move || {
             let mut h = start;
             while h <= tip && !stop.load(Ordering::Relaxed) {
-                let end = (h + batch - 1).min(tip);
-                let calls: Vec<(&str, serde_json::Value)> = (h..=end)
-                    .map(|x| ("getblock", serde_json::json!([x.to_string(), 0])))
-                    .collect();
-                let got = rpc.batch(&calls).and_then(|rs| {
-                    rs.into_iter()
-                        .zip(h..=end)
-                        .map(|(r, x)| {
-                            let v = r?;
-                            let raw = hex::decode(v.as_str().unwrap_or("")).map_err(|_| {
-                                WalletError::Internal(format!("getblock {x}: bad hex"))
-                            })?;
-                            Ok((x, raw))
-                        })
-                        .collect::<Result<Vec<_>>>()
-                });
-                let failed = got.is_err();
-                if tx.send(got).is_err() || failed {
+                let end = h.saturating_add(batch - 1).min(tip);
+                let blocks = match source.block_range(h, end) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                // The source may return fewer blocks than asked (a stream that ended
+                // early) or the wrong heights. A gap must not be scanned over: the next
+                // scan would then believe it is at a height it never read.
+                let mut want = h;
+                for b in blocks {
+                    let out = match b {
+                        Ok(b) if b.height == want => {
+                            want += 1;
+                            Ok(b)
+                        }
+                        Ok(b) => Err(WalletError::Internal(format!(
+                            "the block source returned block {} where {want} was asked",
+                            b.height
+                        ))),
+                        Err(e) => Err(e),
+                    };
+                    let failed = out.is_err();
+                    if tx.send(out).is_err() || failed {
+                        return;
+                    }
+                    // The scan stopped (budget, or a broken link): stop fetching too.
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                }
+                if want != end + 1 {
+                    let _ = tx.send(Err(WalletError::Internal(format!(
+                        "the block source stopped at block {} of {end}",
+                        want - 1
+                    ))));
                     return;
                 }
                 h = end + 1;
             }
         });
         let result = (|| {
-            for batch in rx.iter() {
-                for (h, raw) in batch? {
-                    let (hdr, txs) = parse_block_at(&raw, coin, network, h)?;
-                    if hdr.prev_hash != scan.last.1 {
-                        // The node's chain changed under us; the next scan rewinds.
-                        return Ok(());
+            for b in rx.iter() {
+                let b = match b {
+                    Ok(b) => b,
+                    Err(e @ (WalletError::NodeUnreachable(_) | WalletError::NodeBusy(_))) => {
+                        // The fetch failed before applying another block. Keep the
+                        // complete prefix so the next round starts at the missing block.
+                        if scan.committed != scan.last.0 {
+                            scan.commit(state);
+                        }
+                        return Err(e);
                     }
-                    scan.block(
+                    Err(e) => return Err(e),
+                };
+                let (h, hdr) = (b.height, b.header);
+                if hdr.prev_hash != scan.last.1 {
+                    // The source's chain changed under us; the next scan rewinds.
+                    return Ok(());
+                }
+                match b.body {
+                    crate::chain::BlockBody::Full(txs) => scan.block(
                         coin,
                         network,
                         keys,
@@ -981,14 +1049,18 @@ pub fn scan_view(
                         &hdr,
                         &txs,
                         &mut report,
-                    )?;
-                    progress.scanned.store(h, Relaxed);
-                    if h >= checkpoint_from {
-                        scan.commit(state);
-                    }
-                    if h < tip && budget.is_some_and(|b| started.elapsed() >= b) {
-                        return Ok(());
-                    }
+                    )?,
+                    crate::chain::BlockBody::Compact(cb) => scan.compact_block(
+                        keys, &ivks, &oivks, &hdr, &cb,
+                        crate::params::pq_active(coin, network, h), &mut report,
+                    )?,
+                }
+                progress.scanned.store(h, Relaxed);
+                if h >= checkpoint_from {
+                    scan.commit(state);
+                }
+                if h < tip && budget.is_some_and(|b| started.elapsed() >= b) {
+                    return Ok(());
                 }
             }
             Ok(())
@@ -997,7 +1069,9 @@ pub fn scan_view(
         drop(rx);
         result
     });
-    if scan.committed != scan.last.0 {
+    // A block that failed part-way left the tree with appends the state does not name:
+    // commit only after a clean run.
+    if outcome.is_ok() && scan.committed != scan.last.0 {
         scan.commit(state);
     }
     report.scanned_to = scan.committed;
@@ -1017,6 +1091,7 @@ struct Scanning {
     itree: crate::orchard_pool::IronwoodTree,
     inotes: Vec<OrchardNoteRec>,
     iwitnesses: Vec<Option<crate::orchard_pool::IronwoodWitness>>,
+    pq_coins: Option<Vec<PqCoin>>,
     new_txs: Vec<TxInfo>,
     /// (height, hash) of blocks that brought new notes since the last commit.
     new_blocks: Vec<(u32, String)>,
@@ -1024,6 +1099,39 @@ struct Scanning {
     last: (u32, String),
     /// Height of the last block written into the state.
     committed: u32,
+}
+
+/// Apply spends before receives, in block transaction order. Only the full shared
+/// outpoint identifies a PQ coin; the index alone cannot distinguish coin kinds.
+fn apply_pq(
+    coins: &mut Vec<PqCoin>,
+    receivers: &zcash_address::unified::PqP2shReceivers,
+    txid: [u8; 32],
+    inputs: impl Iterator<Item = crate::compact::PqOutPoint>,
+    outputs: impl Iterator<Item = crate::compact::PqOutput>,
+) -> Result<PqActivity> {
+    let mut activity = PqActivity::default();
+    for input in inputs {
+        if let Some(i) = coins.iter().position(|c| c.outpoint == input) {
+            activity.spent = crate::tx::sum_zat([activity.spent, coins.swap_remove(i).value])?;
+        }
+    }
+    for output in outputs {
+        if (output.format, output.scheme) != (0, 1) {
+            continue;
+        }
+        let mut receiver = [0; 33];
+        receiver[0] = output.scheme;
+        receiver[1..].copy_from_slice(&output.commitment);
+        if receivers.as_bytes().chunks_exact(33).any(|r| r == receiver) {
+            let outpoint = crate::compact::PqOutPoint { txid, index: output.index };
+            if !coins.iter().any(|c| c.outpoint == outpoint) {
+                activity.received = crate::tx::sum_zat([activity.received, output.value])?;
+                coins.push(PqCoin { outpoint, value: output.value });
+            }
+        }
+    }
+    Ok(activity)
 }
 
 impl Scanning {
@@ -1042,8 +1150,10 @@ impl Scanning {
         report: &mut ScanReport,
     ) -> Result<()> {
         let notes_before = report.new_notes;
+        let pq_active = crate::params::pq_active(coin, network, h);
         for tx in txs {
-            let mut ours = false;
+            let pq = if pq_active { self.full_pq(keys, tx)? } else { PqActivity::default() };
+            let mut ours = pq.involves_wallet();
             let mut txid = None;
             if let Some(bundle) = tx.orchard_bundle() {
                 ours |= self.orchard_bundle(tx, bundle, keys, oivks, h, &mut txid, report)?;
@@ -1060,7 +1170,7 @@ impl Scanning {
                         Some(h),
                         Some(i64::from(hdr.time)),
                         keys,
-                    ));
+                    ).with_pq_activity(pq));
                 }
                 continue;
             };
@@ -1127,7 +1237,7 @@ impl Scanning {
                     Some(h),
                     Some(i64::from(hdr.time)),
                     keys,
-                ));
+                ).with_pq_activity(pq));
             }
         }
         if report.new_notes != notes_before {
@@ -1319,6 +1429,246 @@ impl Scanning {
         Ok(ours)
     }
 
+    /// One block seen through an indexer: the same accounting as [`Scanning::block`], from
+    /// compact records instead of full transactions.
+    ///
+    /// What it can and cannot see:
+    /// - notes in every pool the block's action lists carry, and spends of our notes by
+    ///   nullifier: yes, that is what a compact block is for;
+    /// - a transaction's shielded value balances, its payments to third parties, its
+    ///   memos and its transparent inputs/outputs: no. Such a transaction is recorded with
+    ///   `compact` set, so the wallet never treats it as fully known.
+    ///
+    /// The indexer is untrusted, so the block is refused (an error, which leaves the state
+    /// at the previous checkpoint) when a tree does not come out exactly the size the
+    /// block's `chainMetadata` gives: that catches a dropped or duplicated action, and it
+    /// is the only integrity signal left on Zecnero, where the branch id never changes.
+    #[allow(clippy::too_many_arguments)]
+    fn compact_block(
+        &mut self,
+        keys: &ViewingKeys,
+        ivks: &[(Scope, PreparedIncomingViewingKey)],
+        oivks: &[(orchard::keys::Scope, orchard::keys::IncomingViewingKey)],
+        hdr: &BlockHeader,
+        cb: &crate::compact::CompactBlock,
+        pq_active: bool,
+        report: &mut ScanReport,
+    ) -> Result<()> {
+        let h = cb.height;
+        if cb.hash_hex() != hdr.hash {
+            return Err(WalletError::Internal(format!(
+                "block {h}: the indexer's hash and header disagree"
+            )));
+        }
+        let notes_before = report.new_notes;
+        for tx in &cb.vtx {
+            let pq = match (pq_active, &mut self.pq_coins, &keys.pq_receivers) {
+                (true, Some(coins), Some(receivers)) => apply_pq(
+                    coins, receivers, tx.txid, tx.pq_vin.iter().copied(), tx.pq_vout.iter().copied(),
+                )?,
+                _ => PqActivity::default(),
+            };
+            let mut ours = pq.involves_wallet();
+            let txid = tx.txid_hex();
+            ours |= self.compact_sapling(tx, keys, ivks, h, &txid, report)?;
+            for (actions, ironwood) in [(&tx.actions, false), (&tx.ironwood_actions, true)] {
+                for (ai, a) in actions.iter().enumerate() {
+                    ours |= self.compact_orchard_action(
+                        a, ironwood, ai as u32, keys, oivks, h, &txid, report,
+                    )?;
+                }
+            }
+            if ours {
+                self.new_txs.push(TxInfo::compact(txid, h, hdr.time).with_pq_activity(pq));
+            }
+        }
+        for (pool, size, actual) in [
+            ("Sapling", u64::from(cb.sizes.sapling), self.tree.size() as u64),
+            ("Orchard", u64::from(cb.sizes.orchard), self.otree.size() as u64),
+            ("Ironwood", u64::from(cb.sizes.ironwood), self.itree.size() as u64),
+        ] {
+            if size != actual {
+                return Err(WalletError::Internal(format!(
+                    "block {h}: the indexer's {pool} tree size is {size}, the block's outputs make it {actual}"
+                )));
+            }
+        }
+        if report.new_notes != notes_before {
+            self.new_blocks.push((h, hdr.hash.clone()));
+        }
+        self.last = (h, hdr.hash.clone());
+        Ok(())
+    }
+
+    /// The Sapling half of [`Scanning::compact_block`]: spends by nullifier, every
+    /// commitment into the tree and the witnesses, trial decryption of the outputs.
+    fn compact_sapling(
+        &mut self,
+        tx: &crate::compact::CompactTx,
+        keys: &ViewingKeys,
+        ivks: &[(Scope, PreparedIncomingViewingKey)],
+        h: u32,
+        txid: &str,
+        report: &mut ScanReport,
+    ) -> Result<bool> {
+        let mut ours = false;
+        for nf in &tx.spends {
+            let nf = hex::encode(nf);
+            for (i, n) in self.notes.iter_mut().enumerate() {
+                if n.nullifier == nf && n.spent_in.is_none() {
+                    n.spent_in = Some(txid.to_string());
+                    n.spent_height = Some(h);
+                    self.witnesses[i] = None;
+                    ours = true;
+                }
+            }
+        }
+        for (oi, out) in tx.outputs.iter().enumerate() {
+            let node = Node::from_cmu(
+                &Option::from(sapling::note::ExtractedNoteCommitment::from_bytes(&out.cmu))
+                    .ok_or_else(|| WalletError::Internal("block: cmu not in field".into()))?,
+            );
+            self.tree
+                .append(node)
+                .map_err(|_| WalletError::Internal("tree full".into()))?;
+            for w in self.witnesses.iter_mut().flatten() {
+                w.append(node)
+                    .map_err(|_| WalletError::Internal("witness full".into()))?;
+            }
+            let Some((note, _addr, scope)) = crate::compact::sapling_output(
+                ivks,
+                &out.cmu,
+                &out.ephemeral_key,
+                &out.ciphertext,
+            ) else {
+                continue;
+            };
+            let w = Witness::from_tree(self.tree.clone())
+                .ok_or_else(|| WalletError::Internal("witness".into()))?;
+            let pos = u64::from(w.witnessed_position());
+            let nf = keys
+                .sapling_nk(scope)
+                .map(|nk| hex::encode(note.nf(&nk, pos).0))
+                .unwrap_or_default();
+            self.notes.push(NoteRec {
+                txid: txid.to_string(),
+                output_index: oi as u32,
+                height: h,
+                value: note.value().inner(),
+                internal: scope == Scope::Internal,
+                recipient: hex::encode(note.recipient().to_bytes()),
+                rseed: rseed_hex(note.rseed()),
+                nullifier: nf,
+                // A compact output carries no memo: the full plaintext is not served.
+                memo: hex::encode([0u8; 512]),
+                witness: String::new(),
+                spent_in: None,
+                spent_height: None,
+            });
+            self.witnesses.push(Some(w));
+            report.new_notes += 1;
+            ours = true;
+        }
+        Ok(ours)
+    }
+
+    /// One Orchard-pool action from a compact block (the Ironwood pool included, with
+    /// `ironwood` set): its spend by nullifier, its commitment into that pool's tree, and
+    /// its trial decryption with the wallet's Orchard keys.
+    #[allow(clippy::too_many_arguments)]
+    fn compact_orchard_action(
+        &mut self,
+        a: &crate::compact::CompactAction,
+        ironwood: bool,
+        ai: u32,
+        keys: &ViewingKeys,
+        oivks: &[(orchard::keys::Scope, orchard::keys::IncomingViewingKey)],
+        h: u32,
+        txid: &str,
+        report: &mut ScanReport,
+    ) -> Result<bool> {
+        let mut ours = false;
+        let cmx = Option::from(orchard::note::ExtractedNoteCommitment::from_bytes(&a.cmx))
+            .ok_or_else(|| WalletError::Internal("block: cmx not in field".into()))?;
+        let leaf = MerkleHashOrchard::from_cmx(&cmx);
+        let (notes, witnesses, tree) = if ironwood {
+            (&mut self.inotes, &mut self.iwitnesses, &mut self.itree)
+        } else {
+            (&mut self.onotes, &mut self.owitnesses, &mut self.otree)
+        };
+        let nf = hex::encode(a.nullifier);
+        for (i, n) in notes.iter_mut().enumerate() {
+            if n.nullifier == nf && n.spent_in.is_none() {
+                n.spent_in = Some(txid.to_string());
+                n.spent_height = Some(h);
+                witnesses[i] = None;
+                ours = true;
+            }
+        }
+        tree.append(leaf)
+            .map_err(|_| WalletError::Internal("tree full".into()))?;
+        for w in witnesses.iter_mut().flatten() {
+            w.append(leaf)
+                .map_err(|_| WalletError::Internal("witness full".into()))?;
+        }
+        // The full-node path appends for every action; only a decrypted one becomes a note,
+        // so no outgoing viewing key is needed here.
+        let _ = oivks;
+        let Some(fvk) = keys.orchard_fvk() else {
+            return Ok(ours);
+        };
+        let Some((note, addr, scope)) = crate::compact::orchard_action(fvk, a, ironwood) else {
+            return Ok(ours);
+        };
+        if keys.orchard_index_of(&addr).is_none() {
+            return Ok(ours);
+        }
+        let nf = note.nullifier(fvk).to_bytes();
+        let mut rec = OrchardNoteRec::new(
+            txid.to_string(),
+            ai,
+            h,
+            &note,
+            scope == orchard::keys::Scope::Internal,
+            nf,
+            // A compact action carries no memo.
+            &[0u8; 512],
+        );
+        rec.nullifier = hex::encode(nf);
+        if ironwood {
+            let w = crate::orchard_pool::IronwoodWitness::from_tree(self.itree.clone())
+                .ok_or_else(|| WalletError::Internal("ironwood witness".into()))?;
+            self.inotes.push(rec);
+            self.iwitnesses.push(Some(w));
+        } else {
+            let w = OrchardWitness::from_tree(self.otree.clone())
+                .ok_or_else(|| WalletError::Internal("orchard witness".into()))?;
+            self.onotes.push(rec);
+            self.owitnesses.push(Some(w));
+        }
+        report.new_notes += 1;
+        Ok(true)
+    }
+
+    fn full_pq(&mut self, keys: &ViewingKeys, tx: &Transaction) -> Result<PqActivity> {
+        use crate::compact::{PqOutPoint, PqOutput};
+        let (Some(coins), Some(receivers), Some(bundle)) =
+            (&mut self.pq_coins, &keys.pq_receivers, tx.transparent_bundle()) else {
+                return Ok(PqActivity::default());
+            };
+        let inputs = bundle.pq_inputs().iter().map(|i| PqOutPoint {
+            txid: *i.prevout().hash(), index: i.prevout().n(),
+        });
+        let outputs = bundle.pq_outputs().iter().enumerate().map(|(i, o)| PqOutput {
+            value: u64::from(o.value()),
+            format: 0, // The parsed output type only represents ZIP 273 format 0.
+            scheme: o.scheme().to_byte(),
+            commitment: *o.commitment().as_bytes(),
+            index: bundle.pq_output_index(i).expect("parsed PQ output has a shared index"),
+        });
+        apply_pq(coins, receivers, *tx.txid().as_ref(), inputs, outputs)
+    }
+
     /// Writes the scan position into `state` as its new tip.
     fn commit(&mut self, state: &mut SaplingState) {
         for (n, w) in self.notes.iter_mut().zip(&self.witnesses) {
@@ -1345,6 +1695,8 @@ impl Scanning {
             orchard_notes: self.onotes.clone(),
             ironwood_tree: crate::orchard_pool::ironwood_tree_hex(&self.itree),
             ironwood_notes: self.inotes.clone(),
+            pq_coins: self.pq_coins.clone(),
+            pq_history: self.pq_coins.is_some(),
         };
         if let Some(old) = state.tip.replace(point) {
             state.history.push_back(old);
@@ -1364,8 +1716,14 @@ impl Scanning {
 
 /// Decodes a 512-byte memo into text if it is a text memo, without control characters
 /// ([`crate::display_text`]): its sender chooses every byte.
+///
+/// `None` for the all-zero memo: the only memo a compact-scanned note can carry is "no
+/// memo served", and showing that as a blank memo would claim the note had none.
 pub fn memo_text(memo_hex: &str) -> Option<String> {
     let b = hex::decode(memo_hex).ok()?;
+    if b.iter().all(|x| *x == 0) {
+        return None;
+    }
     let mb = zcash_protocol::memo::MemoBytes::from_bytes(&b).ok()?;
     match zcash_protocol::memo::Memo::try_from(mb).ok()? {
         zcash_protocol::memo::Memo::Text(t) => Some(crate::display_text(&t)),
@@ -1489,6 +1847,182 @@ mod tests {
     use super::*;
 
     use crate::params::ZcashCoin::{Zecnero as ZMR, Zcash as ZEC};
+
+    #[test]
+    fn interrupted_fetch_keeps_the_complete_prefix_for_the_next_scan() {
+        use crate::chain::{BlockBody, Blocks, TreeState};
+
+        struct Source { disconnect: bool }
+        impl ChainSource for Source {
+            fn block_range(&self, from: u32, to: u32) -> Result<Blocks<'_>> {
+                Ok(Box::new((from..=to).map(move |h| {
+                    if self.disconnect && h == 3 {
+                        return Err(WalletError::NodeUnreachable("dropped stream".into()));
+                    }
+                    Ok(ChainBlock {
+                        height: h,
+                        header: BlockHeader {
+                            hash: format!("{h:064x}"),
+                            prev_hash: format!("{:064x}", h - 1),
+                            time: 1,
+                        },
+                        body: BlockBody::Full(vec![]),
+                    })
+                })))
+            }
+
+            fn block_hash(&self, h: u32) -> Result<Option<String>> {
+                Ok(Some(format!("{h:064x}")))
+            }
+
+            fn tree_state(&self, height: u32) -> Result<TreeState> {
+                Ok(TreeState {
+                    height,
+                    hash: self.block_hash(height)?,
+                    sapling: "000000".into(),
+                    orchard: "000000".into(),
+                    ironwood: "000000".into(),
+                })
+            }
+        }
+
+        let network = Network::Testnet;
+        let seed = [7; 64];
+        let sapling = SaplingKeys::from_seed(ZEC, network, &seed);
+        let orchard = crate::orchard_pool::OrchardKeys::from_seed(ZEC, network, &seed).unwrap();
+        let keys = ViewingKeys::full(sapling.dfvk, orchard.fvk);
+        let mut state = SaplingState::new(2);
+        let progress = ScanProgress::default();
+        let tip = 100;
+        let err = scan_view(&mut state, ZEC, network, &keys, &Source { disconnect: true },
+            tip, &progress, None).unwrap_err();
+        assert!(matches!(err, WalletError::NodeUnreachable(_)));
+        // Well behind the tip: the normal per-block checkpoints don't cover block 2.
+        assert_eq!(state.scanned_height(), Some(2));
+        let mut state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let report = scan_view(&mut state, ZEC, network, &keys, &Source { disconnect: false },
+            tip, &progress, None).unwrap();
+        assert!(report.done);
+        assert_eq!(state.scanned_height(), Some(tip));
+    }
+
+    /// Synthetic v7 transactions: the scripts stand in for authorizing bytes and
+    /// the receiver is an arbitrary commitment, not a wallet key.
+    #[test]
+    fn pq_full_and_compact_scans_agree_through_reorg() {
+        use crate::chain::{BlockBody, Blocks, ChainBlock, TreeState};
+        use crate::compact::{CompactBlock, CompactTx, PqOutPoint, PqOutput};
+        use zcash_address::unified::{PqP2shReceiver, PqP2shReceivers, PqScheme};
+        use zcash_primitives::transaction::{Authorized, TransactionData};
+        use zcash_protocol::value::{ZatBalance, Zatoshis};
+        use zcash_transparent::{address::Script, bundle::{self, Bundle, OutPoint, TxIn, TxOut, pq}};
+
+        const H: u32 = 3_685_000;
+        let keys = ViewingKeys::from_r2_uivk(None, None, Some(
+            PqP2shReceivers::from_receivers(&[PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x55; 32])]).unwrap(),
+        ));
+        let amount = Zatoshis::const_from_u64;
+        let script = || Script(zcash_script::script::Code(vec![0x51]));
+        let receive = Bundle::from_parts(
+            vec![TxIn::from_parts(OutPoint::new([0x17; 32], 0), script(), 1)],
+            vec![TxOut::new(amount(2), script())],
+            vec![],
+            vec![pq::Output::new(amount(7), pq::Scheme::BONSAI, pq::Commitment::from_bytes([0x55; 32]))],
+            bundle::Authorized,
+        );
+        let build = |b, prev_value, fee| {
+            let tx = TransactionData::<Authorized>::from_parts_v7(
+                BranchId::Nu8, 0, (H + 10).into(), ZatBalance::from_u64(fee).unwrap(),
+                |_| Some(amount(prev_value)), amount(0), amount(fee), Some(b), None, None, None,
+            ).unwrap().freeze().unwrap();
+            let mut bytes = vec![];
+            tx.write(&mut bytes).unwrap();
+            Transaction::read(&bytes[..], BranchId::Nu8).unwrap()
+        };
+        let receive = build(receive, 10, 1);
+        let txid = *receive.txid().as_ref();
+        let outpoint = PqOutPoint { txid, index: 1 };
+        let spend = build(Bundle::from_parts(
+            vec![], vec![TxOut::new(amount(6), script())],
+            vec![pq::Input::new(OutPoint::new(txid, 1), script(), 2).unwrap()],
+            vec![], bundle::Authorized,
+        ), 7, 1);
+        let compact_receive = CompactTx {
+            txid, pq_vout: vec![PqOutput { value: 7, format: 0, scheme: 1, commitment: [0x55; 32], index: 1 }],
+            ..Default::default()
+        };
+        let compact_spend = CompactTx {
+            txid: *spend.txid().as_ref(), pq_vin: vec![outpoint], ..Default::default()
+        };
+
+        struct Fixture(Vec<ChainBlock>);
+        impl ChainSource for Fixture {
+            fn includes_pq(&self) -> bool { true }
+            fn block_range(&self, from: u32, to: u32) -> Result<Blocks<'_>> {
+                Ok(Box::new(self.0.iter().filter(move |b| (from..=to).contains(&b.height)).map(|b| {
+                    let body = match &b.body {
+                        BlockBody::Full(txs) => BlockBody::Full(txs.clone()),
+                        BlockBody::Compact(cb) => BlockBody::Compact(cb.clone()),
+                    };
+                    Ok(ChainBlock { height: b.height, header: b.header.clone(), body })
+                })))
+            }
+            fn block_hash(&self, height: u32) -> Result<Option<String>> {
+                Ok(Some(if height == H - 1 { "00".repeat(32) } else {
+                    self.0.iter().find(|b| b.height == height).unwrap().header.hash.clone()
+                }))
+            }
+            fn tree_state(&self, height: u32) -> Result<TreeState> {
+                Ok(TreeState { height, hash: self.block_hash(height)?, sapling: "000000".into(),
+                    orchard: "000000".into(), ironwood: "000000".into() })
+            }
+        }
+        let header = |hash: u8, prev: u8| BlockHeader {
+            hash: hex::encode([hash; 32]), prev_hash: hex::encode([prev; 32]), time: 1,
+        };
+        let block = |height, hash, prev, body| ChainBlock { height, header: header(hash, prev), body };
+        let compact = |height, hash, prev, txs| BlockBody::Compact(CompactBlock {
+            height, hash: [hash; 32], prev_hash: [prev; 32], time: 1, vtx: txs, sizes: Default::default(),
+        });
+        let receive_id = receive.txid().to_string();
+        let spend_id = spend.txid().to_string();
+        let full = Fixture(vec![
+            block(H, 1, 0, BlockBody::Full(vec![receive])),
+            block(H + 1, 2, 1, BlockBody::Full(vec![spend])),
+        ]);
+        let compact = Fixture(vec![
+            block(H, 1, 0, compact(H, 1, 0, vec![compact_receive])),
+            block(H + 1, 2, 1, compact(H + 1, 2, 1, vec![compact_spend])),
+        ]);
+        let alternate = Fixture(vec![block(H, 1, 0, BlockBody::Full(vec![])),
+                                     block(H + 1, 3, 1, BlockBody::Full(vec![]))]);
+        let scan = |state: &mut SaplingState, source: &dyn ChainSource, tip| {
+            scan_view(state, ZEC, Network::Mainnet, &keys, source, tip, &ScanProgress::default(), None).unwrap()
+        };
+        let expected = [PqCoin { outpoint, value: 7 }];
+        for (source, expected_fee) in [(&full, Some(1)), (&compact, None)] {
+            let mut state = SaplingState::new(H);
+            assert!(scan(&mut state, source, H).done);
+            assert_eq!(state.tip.as_ref().unwrap().pq_coins.as_deref(), Some(expected.as_slice()));
+            assert_eq!(state.txs[&receive_id].pq.as_ref().unwrap().received, 7);
+            // Old experimental file: the unspent set exists, but its activity does not.
+            state.tip.as_mut().unwrap().pq_history = false;
+            state.txs.clear();
+            let bytes = serde_json::to_vec(&state).unwrap();
+            let mut state: SaplingState = serde_json::from_slice(&bytes).unwrap();
+            assert!(scan(&mut state, source, H + 1).done);
+            assert!(state.tip.as_ref().unwrap().pq_history);
+            assert_eq!(state.txs[&receive_id].pq.as_ref().unwrap().received, 7);
+            assert_eq!(state.txs[&spend_id].pq, Some(PqActivity {
+                received: 0, spent: 7, fee: expected_fee,
+            }));
+            assert_eq!(state.tip.as_ref().unwrap().pq_coins, Some(vec![]));
+            assert_eq!(scan(&mut state, &alternate, H + 1).rewound_from, Some(H + 1));
+            assert!(!state.txs.contains_key(&spend_id));
+            assert_eq!(state.txs[&receive_id].pq.as_ref().unwrap().received, 7);
+            assert_eq!(state.tip.as_ref().unwrap().pq_coins.as_deref(), Some(expected.as_slice()));
+        }
+    }
 
     #[test]
     fn sapling_address_hrp_and_roundtrip() {

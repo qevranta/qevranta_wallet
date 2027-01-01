@@ -25,12 +25,15 @@ enum DeviceAuthResult {
   error,
 }
 
+/// The native channel both security classes below share.
+const _securityChannel = MethodChannel('net.qevranta.wallet/security');
+
 /// Device-credential checks: the system prompt (PIN, pattern, password, or
 /// fingerprint, whichever the device uses).
 class DeviceAuth {
   DeviceAuth._();
 
-  static const _channel = MethodChannel('net.qevranta.wallet/security');
+  static const _channel = _securityChannel;
 
   /// True or false when known. Null when the check could not be made (no
   /// channel, or a native error). Callers must treat null as UNKNOWN, never as
@@ -99,7 +102,7 @@ class DeviceAuth {
 class ScreenSecurity {
   ScreenSecurity._();
 
-  static const _channel = MethodChannel('net.qevranta.wallet/security');
+  static const _channel = _securityChannel;
   static int _holders = 0;
 
   static void enable() {
@@ -137,9 +140,9 @@ class ScreenSecurity {
     } on PlatformException catch (e) {
       // Native refused or errored. Protection is not silently assumed: log
       // it, so a screenshot-protection failure is at least diagnosable.
-      debugPrint('setSecure($on) failed: $e');
+      if (kDebugMode) debugPrint('setSecure($on) failed: $e');
     } catch (e) {
-      debugPrint('setSecure($on) threw: $e');
+      if (kDebugMode) debugPrint('setSecure($on) threw: $e');
     }
   }
 }

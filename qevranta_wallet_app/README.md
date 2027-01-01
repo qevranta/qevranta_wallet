@@ -1,17 +1,14 @@
 # qevranta_wallet_app
 
-A new Flutter project.
+The Qevranta Wallet app: a Flutter front end (Dart UI, Rust FFI bridge, in-process
+Tor) for the `qevranta-wallet` library. It is the desktop and Android shell for
+shielded ZMR (Zecnero) and ZEC (Zcash).
 
-## Getting Started
+- `lib/` — Dart UI and services
+- `rust/` — the flutter_rust_bridge bridge crate
+- `rust/tor-embedded/` — the in-process Tor client (Arti), built as a static lib
+- `test/` — widget and unit tests (`flutter test`)
 
-This project is a starting point for a Flutter application.
-
-A few resources to get you started if this is your first Flutter project:
-
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+Run `flutter analyze lib` and `flutter test` from this directory. The project is
+part of the public repository at https://github.com/qevranta/qevranta_wallet; see
+the root [README](../README.md) for build steps and release notes.

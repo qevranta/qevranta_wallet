@@ -191,7 +191,7 @@ pub(crate) fn probe_for(
     let tip = info
         .get("blocks")
         .and_then(Value::as_u64)
-        .map(|b| b as u32)
+        .and_then(|b| u32::try_from(b).ok())
         .ok_or_else(|| WalletError::Internal("getblockchaininfo without blocks".into()))?;
     // NU1's and NU2's activation heights as the node has them ("upgrades" keyed by branch id).
     // Regtest takes them from the node (they are node configuration); on Mainnet and the
@@ -201,7 +201,7 @@ pub(crate) fn probe_for(
             .and_then(Value::as_object)
             .and_then(|u| u.iter().find(|(k, _)| k.eq_ignore_ascii_case(branch)))
             .and_then(|(_, v)| v.get("activationheight").and_then(Value::as_u64))
-            .map(|h| h as u32)
+            .and_then(|h| u32::try_from(h).ok())
     };
     let node_nu1 = node_height("02524d5a");
     let node_nu2 = node_height("03524d5a");
@@ -237,6 +237,7 @@ pub(crate) fn probe_for(
             zcash_protocol::consensus::NetworkUpgrade::Nu6_2,
             zcash_protocol::consensus::NetworkUpgrade::Nu6_3,
             zcash_protocol::consensus::NetworkUpgrade::Nu7,
+            zcash_protocol::consensus::NetworkUpgrade::Nu8,
         ] {
             let branch = format!("{:08x}", u32::from(nu.branch_id()));
             let node = node_height(&branch);
@@ -255,14 +256,20 @@ pub(crate) fn probe_for(
     }
     // The node must be signing-compatible with us: its next block's branch id is the one this
     // wallet uses for that height.
-    if let Some(next) = info.pointer("/consensus/nextblock").and_then(Value::as_str) {
-        let want = u32::from(crate::params::branch_id_for(coin, network, tip + 1));
-        if u32::from_str_radix(next, 16).ok() != Some(want) {
-            return Err(WalletError::Internal(format!(
-                "node reports next-block branch id {next}, expected {want:08x} for block {}; update the wallet or the node",
-                tip + 1
-            )));
-        }
+    let next = info
+        .pointer("/consensus/nextblock")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            WalletError::Internal(
+                "the node did not report its next-block branch id; cannot confirm it signs like this wallet".into(),
+            )
+        })?;
+    let want = u32::from(crate::params::branch_id_for(coin, network, tip + 1));
+    if u32::from_str_radix(next, 16).ok() != Some(want) {
+        return Err(WalletError::Internal(format!(
+            "node reports next-block branch id {next}, expected {want:08x} for block {}; update the wallet or the node",
+            tip + 1
+        )));
     }
     let peer_count = || {
         rpc.call("getpeerinfo", json!([])).ok().and_then(|v| {
@@ -313,6 +320,9 @@ pub struct SyncJob {
     pub(crate) coin: crate::params::ZcashCoin,
     pub(crate) network: Network,
     pub(crate) rpc: RpcConfig,
+    pub(crate) sync_source: crate::chain::SyncSource,
+    /// The user's own indexer address (`.onion` only), when set.
+    pub(crate) sync_indexer_url: Option<String>,
     pub(crate) check_genesis: bool,
     /// Every transparent address of the wallet.
     pub(crate) known: Vec<String>,
@@ -349,6 +359,8 @@ pub struct SyncOutcome {
     pub(crate) sapling_gen: u64,
     pub(crate) scan: Option<Result<ScanReport>>,
     pub(crate) rpc: RpcConfig,
+    pub(crate) sync_source: crate::chain::SyncSource,
+    pub(crate) sync_indexer_url: Option<String>,
 }
 
 impl SyncJob {
@@ -362,6 +374,8 @@ impl SyncJob {
             sapling_gen: self.sapling_gen,
             scan: None,
             rpc: self.rpc.clone(),
+            sync_source: self.sync_source,
+            sync_indexer_url: self.sync_indexer_url.clone(),
         };
         let rpc = match Rpc::new(self.rpc.clone()) {
             Ok(r) => r,
@@ -378,16 +392,52 @@ impl SyncJob {
             out.mempool = rpc.raw_mempool().ok().map(|v| v.into_iter().collect());
         }
         let mut st = self.sapling;
+        // Blocks come from the node's JSON-RPC (`FullNodeSource`) or a lightwalletd indexer
+        // (`LightwalletdSource`, chosen by the caller); the tip and the branch check above
+        // stay on the node either way.
+        let full = crate::chain::FullNodeSource::new(&rpc, self.coin, self.network);
+        let watch_pq = self.coin == crate::params::ZcashCoin::Zcash && self.keys.pq_receivers.is_some();
+        let indexer = match self.sync_source {
+            crate::chain::SyncSource::FullNode => None,
+            crate::chain::SyncSource::Lightwalletd => match crate::chain::LightwalletdSource::for_configured(
+                self.sync_indexer_url.as_deref(),
+                self.rpc.socks_proxy_url.as_deref(),
+                self.coin,
+                self.network,
+            )
+            .and_then(|s| s.for_scan(watch_pq))
+            {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    out.scan = Some(Err(e));
+                    return out;
+                }
+            },
+        };
+        // An indexer without PQ support omits those fields. After activation use the
+        // node instead; a missing pool must never be recorded as an empty pool.
+        let indexer = indexer.filter(|s| {
+            !watch_pq || !crate::params::pq_active(self.coin, self.network, tip) || s.scans_pq()
+        });
+        let source: &dyn crate::chain::ChainSource = match &indexer {
+            Some(s) => s,
+            None => &full,
+        };
         out.scan = Some(sapling::scan_view(
             &mut st,
             self.coin,
             self.network,
             &self.keys,
-            &rpc,
+            source,
             tip,
             &self.progress,
             budget,
         ));
+        // A compact-scanned transaction of this wallet has no fee and no payees; the node's
+        // full record fills them in. Best effort: a record that stays compact is retried next round.
+        if indexer.is_some() {
+            upgrade_compact_txs(&rpc, &mut st, &self.keys, self.coin, self.network);
+        }
         // A pending send that the node has neither mined nor kept in its mempool goes out
         // again: zecnerod puts no transaction of a block that a reorg removed back into its
         // mempool once the mempool has seen that block. Only with the scan at the tip, which
@@ -484,6 +534,58 @@ impl SyncJob {
     }
 }
 
+/// Replaces each compact record in `st` with the node's full record of the same transaction
+/// (see [`upgraded_record`]). A failed call leaves the records as they are.
+fn upgrade_compact_txs(
+    rpc: &Rpc,
+    st: &mut SaplingState,
+    keys: &crate::viewkey::ViewingKeys,
+    coin: crate::params::ZcashCoin,
+    network: Network,
+) {
+    let ids: Vec<String> = st
+        .txs
+        .values()
+        .filter(|t| t.compact)
+        .map(|t| t.txid.clone())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let calls: Vec<(&str, Value)> = ids
+        .iter()
+        .map(|t| ("getrawtransaction", json!([t, 1])))
+        .collect();
+    let Ok(results) = rpc.batch(&calls) else {
+        return;
+    };
+    for (id, r) in ids.iter().zip(results) {
+        let Ok(v) = r else { continue };
+        let Ok(full) = tx_info_from_verbose_view(coin, network, &v, keys) else {
+            continue;
+        };
+        let upgraded = st.txs.get(id).and_then(|s| upgraded_record(s, full));
+        if let Some(u) = upgraded {
+            st.txs.insert(id.clone(), u);
+        }
+    }
+}
+
+/// The node's full record `full` in place of the compact record `stored`, or `None` when
+/// they do not describe the same transaction at the same height (the indexer and the node
+/// disagree, so the compact record stays).
+pub fn upgraded_record(stored: &TxInfo, mut full: TxInfo) -> Option<TxInfo> {
+    if !stored.compact || full.txid != stored.txid || full.height != stored.height {
+        return None;
+    }
+    if let Some(mut pq) = stored.pq.clone() {
+        // Raw transactions provide the fee, but only the scan attributes PQ outpoints.
+        pq.fee = full.pq.as_ref().and_then(|p| p.fee);
+        full.pq = Some(pq);
+    }
+    Some(full)
+}
+
 /// A `getrawtransaction <txid> 1` answer as a history record (parsed from its `hex`).
 pub fn tx_info_from_verbose(
     coin: crate::params::ZcashCoin,
@@ -524,7 +626,7 @@ pub fn tx_info_from_verbose_view(
         .get("height")
         .and_then(Value::as_i64)
         .filter(|h| *h > 0)
-        .map(|h| h as u32);
+        .and_then(|h| u32::try_from(h).ok());
     let time = v
         .get("blocktime")
         .or_else(|| v.get("time"))
@@ -636,6 +738,40 @@ mod tests {
             Some(&view(5, Some(3), None)),
             1000 + 601
         )));
+    }
+
+    #[test]
+    fn compact_record_upgrades_only_to_the_same_transaction_at_the_same_height() {
+        let full = |txid: &str, height| TxInfo {
+            txid: txid.into(),
+            height,
+            time: Some(1),
+            coinbase: false,
+            inputs: vec![],
+            outputs: vec![],
+            sapling_spends: 0,
+            sapling_value_balance: 0,
+            sent_to: vec![(String::from("zs1x"), 5)],
+            orchard_actions: 0,
+            orchard_value_balance: 0,
+            ironwood_value_balance: 0,
+            compact: false,
+            pq: None,
+        };
+        let mut compact = TxInfo::compact("aa".into(), 10, 1);
+        compact.pq = Some(crate::sapling::PqActivity { received: 0, spent: 7, fee: None });
+        let mut mined = full("aa", Some(10));
+        mined.pq = Some(crate::sapling::PqActivity { fee: Some(1), ..Default::default() });
+        let upgraded = upgraded_record(&compact, mined).unwrap();
+        assert_eq!(upgraded.pq.unwrap(), crate::sapling::PqActivity {
+            received: 0, spent: 7, fee: Some(1),
+        });
+        // Another height, or another txid, means the indexer and the node disagree.
+        assert!(upgraded_record(&compact, full("aa", Some(11))).is_none());
+        assert!(upgraded_record(&compact, full("bb", Some(10))).is_none());
+        // A record that is already full is left alone.
+        let done = full("aa", Some(10));
+        assert!(upgraded_record(&done, full("aa", Some(10))).is_none());
     }
 
     #[test]

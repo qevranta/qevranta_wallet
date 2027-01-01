@@ -64,12 +64,20 @@ class BackupFile {
     // same passphrase. A truncated or partial write must never be reported
     // as a good backup - it would be a backup the user believes in but
     // cannot restore from.
-    final written = await XFile(location.path).readAsString();
-    if (written != envelope) {
-      throw const FormatException(
-          'the saved file does not match the backup that was written');
+    // A file that fails the readback is not left on disk as a backup (item 113).
+    try {
+      final written = await XFile(location.path).readAsString();
+      if (written != envelope) {
+        throw const FormatException(
+            'the saved file does not match the backup that was written');
+      }
+      await _verifyEnvelope(written, backupPassphrase);
+    } catch (_) {
+      try {
+        await File(location.path).delete();
+      } catch (_) {}
+      rethrow;
     }
-    await _verifyEnvelope(written, backupPassphrase);
     return true;
   }
 

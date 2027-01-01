@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:material_ui/material_ui.dart';
 
 import '../main.dart';
+import '../services/clipboard_guard.dart';
 import '../services/paths.dart';
 import '../services/security.dart';
 import '../services/wallet_service.dart';
@@ -45,6 +46,7 @@ class _CreateScreenState extends State<CreateScreen> {
   String _err = '';
   String? _pendingPath;
   bool _opened = false;
+  bool _generating = false;
 
   /// The birthday the new wallet was stored with (node tip rounded back to
   /// the nearest 1000), shown on the seed page so the user sees the scan start.
@@ -58,17 +60,23 @@ class _CreateScreenState extends State<CreateScreen> {
     ScreenSecurity.enable();
   }
 
-  @override
-  void dispose() {
-    // Seed material leaves state as soon as the screen is gone, so verified
-    // words do not linger in widget state (they live in the encrypted wallet
-    // file and nowhere else in Dart memory beyond this screen's lifetime).
+  /// Drops the seed words and the quiz answers from state and controllers.
+  void _clearSeed() {
     _seed = '';
     _words = [];
     _quizIdx = [];
     for (final c in _quizAnswers) {
       c.clear();
     }
+  }
+
+  @override
+  void dispose() {
+    // Seed material leaves state as soon as the screen is gone, so verified
+    // words do not linger in widget state (they live in the encrypted wallet
+    // file and nowhere else in Dart memory beyond this screen's lifetime).
+    _clearSeed();
+    _pass.clear();
     ScreenSecurity.disable();
     _name.dispose();
     _pass.dispose();
@@ -78,7 +86,19 @@ class _CreateScreenState extends State<CreateScreen> {
     super.dispose();
   }
 
+  /// A second tap while the first is still in progress does nothing: the guard is
+  /// set before the first await, unlike `_busy`, which is set after it.
   Future<void> _generate() async {
+    if (_generating) return;
+    _generating = true;
+    try {
+      await _generateOnce();
+    } finally {
+      _generating = false;
+    }
+  }
+
+  Future<void> _generateOnce() async {
     final name = _name.text.trim();
     if (!AppPaths.isValidWalletName(name)) {
       setState(() => _err = AppPaths.nameRule);
@@ -222,6 +242,10 @@ class _CreateScreenState extends State<CreateScreen> {
         _err = 'The wallet is saved, but could not be opened now: $e. '
             'Open it from the wallet list.';
       }
+      // The seed is verified and the wallet is saved: the words and the passphrase
+      // are no longer needed in this screen.
+      _clearSeed();
+      _pass.clear();
       if (mounted) setState(() => _stage = 3);
     } catch (e) {
       if (mounted) setState(() => _err = 'Could not finish the wallet: $e');
@@ -265,14 +289,10 @@ class _CreateScreenState extends State<CreateScreen> {
   Future<void> _abandon() async {
     final pending = _pendingPath;
     _pendingPath = null;
-    // Seed material leaves state as soon as the user abandons, not just at
-    // screen teardown.
-    _seed = '';
-    _words = [];
-    _quizIdx = [];
-    for (final c in _quizAnswers) {
-      c.clear();
-    }
+    // Seed material and the passphrase leave state as soon as the user abandons,
+    // not just at screen teardown.
+    _clearSeed();
+    _pass.clear();
     // Release the Rust wallet first: on Windows its file handles block deletion.
     try {
       await WalletService.close();
@@ -403,11 +423,28 @@ class _CreateScreenState extends State<CreateScreen> {
                   onPressed: () => setState(() => _showSeed = true),
                   child: const Text('Reveal words'),
                 )
-              else
+              else ...[
                 Text(_seed,
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                         fontSize: 16, height: 1.6, fontFamily: 'monospace')),
+                const SizedBox(height: 12),
+                // Copy goes through ClipboardGuard: it clears after 45s and when the
+                // app locks or goes to the background.
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.copy, size: 16),
+                  label: const Text('Copy words'),
+                  onPressed: () async {
+                    final messenger = ScaffoldMessenger.of(context);
+                    await ClipboardGuard.copy(_seed);
+                    if (!mounted) return;
+                    messenger.showSnackBar(const SnackBar(
+                        content:
+                            Text('Copied - clears from the clipboard in 45s.'),
+                        duration: Duration(seconds: 2)));
+                  },
+                ),
+              ],
             ]),
           ),
           const SizedBox(height: 20),

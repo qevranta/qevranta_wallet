@@ -1,5 +1,7 @@
 //! Fee computation, coin selection, v5 transaction construction and signing.
 
+pub(crate) mod pq;
+
 use secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
 use zcash_primitives::transaction::{
@@ -29,10 +31,20 @@ pub const P2PKH_OUTPUT_SIZE: u64 = 34;
 /// zecnerod's dust rule (zebra-chain `transparent::Output::is_dust`):
 /// `value < 3 * (100 * (serialized_output_size + 148) / 1000)`. For a P2PKH output (34 bytes)
 /// and a P2SH output (32 bytes) this is 54 zatoshis.
-pub fn dust_threshold(output_size: u64) -> u64 {
+pub const fn dust_threshold(output_size: u64) -> u64 {
     3 * (100 * (output_size + 148) / 1000)
 }
-pub const DUST: u64 = 54;
+/// The dust limit for a P2PKH output (34 bytes).
+pub const DUST: u64 = dust_threshold(34);
+
+/// Sorts coins largest value first, ties broken by outpoint.
+fn sort_largest_first(coins: &mut [Coin]) {
+    coins.sort_by(|a, b| {
+        b.value
+            .cmp(&a.value)
+            .then(a.outpoint_key().cmp(&b.outpoint_key()))
+    });
+}
 
 /// ZIP-317 conventional fee for a transaction with `n_in` P2PKH inputs and `n_out`
 /// P2PKH/P2SH outputs (no shielded parts).
@@ -88,12 +100,8 @@ pub fn select_at_most(coins: &[Coin], amount: u64, max_inputs: usize) -> Result<
         return Err(WalletError::AmountBelowDust { amount, dust: DUST });
     }
     let mut sorted = coins.to_vec();
-    sorted.sort_by(|a, b| {
-        b.value
-            .cmp(&a.value)
-            .then(a.outpoint_key().cmp(&b.outpoint_key()))
-    });
-    let spendable: u64 = sorted.iter().take(max).map(|c| c.value).sum();
+    sort_largest_first(&mut sorted);
+    let spendable = sum_zat(sorted.iter().take(max).map(|c| c.value))?;
     let mut total = 0u64;
     let mut picked = Vec::new();
     for c in sorted.into_iter().take(max) {
@@ -150,13 +158,9 @@ pub fn select_sweep(coins: &[Coin]) -> Result<Plan> {
 /// As [`select_sweep`], with at most `max_inputs` coins (1 to `MAX_INPUTS`).
 pub fn select_sweep_at_most(coins: &[Coin], max_inputs: usize) -> Result<Plan> {
     let mut sorted = coins.to_vec();
-    sorted.sort_by(|a, b| {
-        b.value
-            .cmp(&a.value)
-            .then(a.outpoint_key().cmp(&b.outpoint_key()))
-    });
+    sort_largest_first(&mut sorted);
     sorted.truncate(max_inputs.clamp(1, MAX_INPUTS));
-    let total: u64 = sorted.iter().map(|c| c.value).sum();
+    let total = sum_zat(sorted.iter().map(|c| c.value))?;
     let fee = zip317_fee(sorted.len(), 1);
     if sorted.is_empty() || total < fee + DUST {
         return Err(WalletError::InsufficientFunds {
@@ -192,6 +196,16 @@ pub(crate) fn change_unaffordable(more: u64, less: u64) -> WalletError {
     ))
 }
 
+/// The sum of zatoshi values. Refused, not wrapped, when it overflows `u64` or passes the money
+/// supply: the values come from a node or a wallet file.
+pub(crate) fn sum_zat(values: impl IntoIterator<Item = u64>) -> Result<u64> {
+    values
+        .into_iter()
+        .try_fold(0u64, |s, v| s.checked_add(v))
+        .filter(|s| *s <= zcash_protocol::value::MAX_MONEY)
+        .ok_or_else(|| WalletError::Internal("a sum of values is above the money supply".into()))
+}
+
 fn finish(p: Plan) -> Result<Plan> {
     check_plan(&p)?;
     Ok(p)
@@ -199,7 +213,7 @@ fn finish(p: Plan) -> Result<Plan> {
 
 /// Invariants every plan must satisfy before it can be signed.
 pub fn check_plan(p: &Plan) -> Result<()> {
-    let total: u64 = p.inputs.iter().map(|c| c.value).sum();
+    let total = sum_zat(p.inputs.iter().map(|c| c.value))?;
     let n_out = if p.change > 0 { 2 } else { 1 };
     if p.inputs.is_empty() || p.inputs.len() > MAX_INPUTS {
         return Err(WalletError::Internal("bad input count".into()));
@@ -334,18 +348,19 @@ pub fn build_and_sign(
     let tbundle = unsigned.transparent_bundle().expect("set above").clone();
     let sd = PrecomputedSighashData::new(unsigned, &())
         .map_err(|e| WalletError::Internal(format!("sighash data: {e:?}")))?;
+    // Only legacy inputs can enter this builder. Keep the signing callbacks
+    // fallible so a bad index or unexpected PQ input never panics.
     let signed_bundle = tbundle
-        .apply_signatures(
-            |input| {
-                let inner = match input {
-                    zcash_transparent::sighash::SignableTransparentInput::Legacy(si) => si,
-                    zcash_transparent::sighash::SignableTransparentInput::Pq(_) => {
-                        unreachable!("no PQ inputs in a legacy-only bundle")
+        .try_apply_signatures(
+            |input| -> std::result::Result<_, Box<dyn std::error::Error>> {
+                match input {
+                    zcash_transparent::sighash::SignableTransparentInput::Legacy(si) => {
+                        Ok(*sd.signature_hash(&SignableInput::Transparent(si))?.as_ref())
                     }
-                };
-                *sd.signature_hash(&SignableInput::Transparent(inner))
-                    .expect("valid input index")
-                    .as_ref()
+                    zcash_transparent::sighash::SignableTransparentInput::Pq(_) => {
+                        Err("use the separate PQ spend path".into())
+                    }
+                }
             },
             &signing,
             &zcash_transparent::builder::NoPqKeys,

@@ -270,10 +270,12 @@ pub struct SwapThrottle {
 impl SwapThrottle {
     pub fn allow_quote(&mut self, now: u64, policy: &SwapPolicy) -> Result<()> {
         if let Some(last) = self.last_quote_at {
-            if now.saturating_sub(last) < policy.min_quote_interval_secs {
+            // Saturating: the local clock can go back.
+            let elapsed = now.saturating_sub(last);
+            if elapsed < policy.min_quote_interval_secs {
                 return Err(WalletError::SwapRateLimited(format!(
                     "wait {}s before requesting another quote",
-                    policy.min_quote_interval_secs - (now - last)
+                    policy.min_quote_interval_secs - elapsed
                 )));
             }
         }
@@ -287,6 +289,28 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Builds a provider API URL. Path segments and query values are percent-encoded,
+/// so user-supplied values cannot change the path or add parameters.
+fn api_url(base: &str, segments: &[&str], query: &[(&str, &str)]) -> Result<String> {
+    let mut url = url::Url::parse(base)
+        .map_err(|e| WalletError::SwapProvider(format!("bad base URL {base}: {e}")))?;
+    url.path_segments_mut()
+        .map_err(|_| WalletError::SwapProvider(format!("base URL {base} takes no path")))?
+        .pop_if_empty()
+        .extend(segments);
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query.iter().copied());
+    }
+    Ok(url.to_string())
+}
+
+/// The provider's value when it sent a non-empty one, else the stored value.
+fn or_stored(from_provider: Option<String>, stored: &str) -> String {
+    from_provider
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| stored.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -425,8 +449,9 @@ pub trait SwapProvider: Send + Sync {
         payout_address: &str,
         refund_address: Option<&str>,
     ) -> Result<Swap>;
-    /// Look up the current status of a swap.
-    fn status(&self, client: &SwapClient, swap_id: &str) -> Result<Swap>;
+    /// Look up the current status of a swap. `swap` is the stored record: the
+    /// result starts from it and takes only the fields the provider returned.
+    fn status(&self, client: &SwapClient, swap: &Swap) -> Result<Swap>;
 }
 
 // ---------------------------------------------------------------------------
@@ -451,9 +476,17 @@ impl SwapProvider for Trocador {
     ) -> Result<ProviderOffer> {
         let (ft, fnw) = from.trocador();
         let (tt, tnw) = to.trocador();
-        let url = format!(
-            "{TROCADOR_BASE}new_rate?ticker_from={ft}&ticker_to={tt}&network_from={fnw}&network_to={tnw}&amount_from={amount_from}"
-        );
+        let url = api_url(
+            TROCADOR_BASE,
+            &["new_rate"],
+            &[
+                ("ticker_from", ft),
+                ("ticker_to", tt),
+                ("network_from", fnw),
+                ("network_to", tnw),
+                ("amount_from", amount_from),
+            ],
+        )?;
         let v = client.get(&url, &Auth::Trocador)?;
         if let Some(msg) = v.get("error").and_then(|e| e.as_str()) {
             return Err(WalletError::SwapProvider(format!("trocador: {msg}")));
@@ -481,9 +514,12 @@ impl SwapProvider for Trocador {
                     amount_to: q.get("amount_to").and_then(json_str).unwrap_or_default(),
                     kycrating: q.get("kycrating").and_then(json_str).unwrap_or_default(),
                     logpolicy: q.get("logpolicy").and_then(json_str).unwrap_or_default(),
-                    eta: q.get("eta").and_then(|x| x.as_u64()).map(|n| n as u32),
+                    eta: q.get("eta").and_then(|x| x.as_u64()).and_then(|n| u32::try_from(n).ok()),
                     waste: q.get("waste").and_then(|x| x.as_f64()),
-                    insurance: q.get("insurance").and_then(|x| x.as_u64()).map(|n| n as u32),
+                    insurance: q
+                        .get("insurance")
+                        .and_then(|x| x.as_u64())
+                        .and_then(|n| u32::try_from(n).ok()),
                     amount_to_usd: q.get("amount_to_USD").and_then(json_str),
                 });
             }
@@ -525,7 +561,7 @@ impl SwapProvider for Trocador {
             .first()
             .map(|e| e.exchange.clone())
             .unwrap_or_default();
-        let mut body = serde_json::json!({
+        let body = serde_json::json!({
             "id": offer.quote_id,
             "ticker_from": ft,
             "ticker_to": tt,
@@ -539,16 +575,25 @@ impl SwapProvider for Trocador {
             "refund": refund_address.unwrap_or("0"),
             "refund_memo": "0",
         });
-        if refund_address.is_none() {
-            body["refund"] = serde_json::Value::String("0".into());
-        }
         let v = client.post(&format!("{TROCADOR_BASE}new_trade"), &Auth::Trocador, &body)?;
         if let Some(msg) = v.get("error").and_then(|e| e.as_str()) {
             return Err(WalletError::SwapProvider(format!("trocador: {msg}")));
         }
+        let id = v
+            .get("trade_id")
+            .and_then(json_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| WalletError::SwapProvider("trocador: no trade id in the answer".into()))?;
+        let deposit_address = v
+            .get("address_provider")
+            .and_then(json_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WalletError::SwapProvider("trocador: no deposit address in the answer".into())
+            })?;
         let now = now_secs();
         Ok(Swap {
-            id: v.get("trade_id").and_then(json_str).unwrap_or_default(),
+            id,
             provider: SwapProviderKind::Trocador,
             from_coin: offer.from_coin,
             to_coin: offer.to_coin,
@@ -557,7 +602,7 @@ impl SwapProvider for Trocador {
                 .get("amount_to")
                 .and_then(json_str)
                 .unwrap_or_else(|| offer.amount_to.clone()),
-            deposit_address: v.get("address_provider").and_then(json_str).unwrap_or_default(),
+            deposit_address,
             payout_address: payout_address.to_string(),
             refund_address: refund_address.map(|s| s.to_string()),
             status: v
@@ -569,9 +614,9 @@ impl SwapProvider for Trocador {
         })
     }
 
-    fn status(&self, client: &SwapClient, swap_id: &str) -> Result<Swap> {
+    fn status(&self, client: &SwapClient, swap: &Swap) -> Result<Swap> {
         let v = client.get(
-            &format!("{TROCADOR_BASE}trade?id={swap_id}"),
+            &api_url(TROCADOR_BASE, &["trade"], &[("id", swap.id.as_str())])?,
             &Auth::Trocador,
         )?;
         // The trade endpoint answers with an array of one trade.
@@ -579,27 +624,23 @@ impl SwapProvider for Trocador {
             .as_array()
             .and_then(|a| a.first().cloned())
             .unwrap_or(v.clone());
-        let now = now_secs();
-        Ok(Swap {
-            id: swap_id.to_string(),
-            provider: SwapProviderKind::Trocador,
-            from_coin: SwapCoin::ZecShielded,
-            to_coin: SwapCoin::Xmr,
-            amount_from: t.get("amount_from").and_then(json_str).unwrap_or_default(),
-            amount_to: t.get("amount_to").and_then(json_str).unwrap_or_default(),
-            deposit_address: t
-                .get("address_provider")
-                .and_then(json_str)
-                .unwrap_or_default(),
-            payout_address: t.get("address_user").and_then(json_str).unwrap_or_default(),
-            refund_address: t.get("refund_address").and_then(json_str),
-            status: t
-                .get("status")
-                .and_then(json_str)
-                .unwrap_or_else(|| "unknown".to_string()),
-            created: 0,
-            updated: now,
-        })
+        // Coins and creation time come from the stored swap; provider fields the
+        // answer omits keep their stored values.
+        let mut s = swap.clone();
+        s.amount_from = or_stored(t.get("amount_from").and_then(json_str), &swap.amount_from);
+        s.amount_to = or_stored(t.get("amount_to").and_then(json_str), &swap.amount_to);
+        s.deposit_address =
+            or_stored(t.get("address_provider").and_then(json_str), &swap.deposit_address);
+        s.payout_address =
+            or_stored(t.get("address_user").and_then(json_str), &swap.payout_address);
+        s.refund_address = t
+            .get("refund_address")
+            .and_then(json_str)
+            .filter(|r| !r.is_empty())
+            .or_else(|| swap.refund_address.clone());
+        s.status = or_stored(t.get("status").and_then(json_str), &swap.status);
+        s.updated = now_secs();
+        Ok(s)
     }
 }
 
@@ -626,12 +667,16 @@ impl SageSwap {
                 "sageswap: pair not listed".into(),
             ));
         };
-        let v = client.get(
-            &format!(
-                "{SAGESWAP_BASE}rate?input_currency={fid}&output_currency={tid}&input_currency_amount={amount_from}"
-            ),
-            &Auth::SageSwap,
+        let url = api_url(
+            SAGESWAP_BASE,
+            &["rate"],
+            &[
+                ("input_currency", fid),
+                ("output_currency", tid),
+                ("input_currency_amount", amount_from),
+            ],
         )?;
+        let v = client.get(&url, &Auth::SageSwap)?;
         let data = v.get("data").unwrap_or(&v);
         let amount_to = data
             .get("outputCurrencyAmount")
@@ -691,18 +736,27 @@ impl SwapProvider for SageSwap {
         }
         let v = client.post(&format!("{SAGESWAP_BASE}transactions"), &Auth::SageSwap, &body)?;
         let data = v.get("data").unwrap_or(&v);
+        let id = data
+            .get("uuid")
+            .and_then(json_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| WalletError::SwapProvider("sageswap: no swap id in the answer".into()))?;
+        let deposit_address = data
+            .get("inputCurrencyAddress")
+            .and_then(json_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WalletError::SwapProvider("sageswap: no deposit address in the answer".into())
+            })?;
         let now = now_secs();
         Ok(Swap {
-            id: data.get("uuid").and_then(json_str).unwrap_or_default(),
+            id,
             provider: SwapProviderKind::SageSwap,
             from_coin: offer.from_coin,
             to_coin: offer.to_coin,
             amount_from: offer.amount_from.clone(),
             amount_to: offer.amount_to.clone(),
-            deposit_address: data
-                .get("inputCurrencyAddress")
-                .and_then(json_str)
-                .unwrap_or_default(),
+            deposit_address,
             payout_address: payout_address.to_string(),
             refund_address: refund_address.map(|s| s.to_string()),
             status: "waiting".to_string(),
@@ -711,33 +765,21 @@ impl SwapProvider for SageSwap {
         })
     }
 
-    fn status(&self, client: &SwapClient, swap_id: &str) -> Result<Swap> {
+    fn status(&self, client: &SwapClient, swap: &Swap) -> Result<Swap> {
         let v = client.get(
-            &format!("{SAGESWAP_BASE}transactions/{swap_id}"),
+            &api_url(SAGESWAP_BASE, &["transactions", swap.id.as_str()], &[])?,
             &Auth::SageSwap,
         )?;
         let data = v.get("data").unwrap_or(&v);
-        let now = now_secs();
-        Ok(Swap {
-            id: swap_id.to_string(),
-            provider: SwapProviderKind::SageSwap,
-            from_coin: SwapCoin::ZecShielded,
-            to_coin: SwapCoin::Xmr,
-            amount_from: String::new(),
-            amount_to: String::new(),
-            deposit_address: data
-                .get("inputCurrencyAddress")
-                .and_then(json_str)
-                .unwrap_or_default(),
-            payout_address: String::new(),
-            refund_address: None,
-            status: data
-                .get("status")
-                .and_then(json_str)
-                .unwrap_or_else(|| "unknown".to_string()),
-            created: 0,
-            updated: now,
-        })
+        // Amounts, payout and refund addresses are not in this answer: keep the stored ones.
+        let mut s = swap.clone();
+        s.deposit_address = or_stored(
+            data.get("inputCurrencyAddress").and_then(json_str),
+            &swap.deposit_address,
+        );
+        s.status = or_stored(data.get("status").and_then(json_str), &swap.status);
+        s.updated = now_secs();
+        Ok(s)
     }
 }
 
@@ -764,10 +806,9 @@ pub fn quote_all(
         offers: Vec::new(),
         notes: Vec::new(),
     };
-    if let Ok(o) = SageSwap.quote(client, from, to, amount_from) {
-        q.offers.push(o);
-    } else {
-        let _ = &mut q.notes;
+    match SageSwap.quote(client, from, to, amount_from) {
+        Ok(o) => q.offers.push(o),
+        Err(e) => q.notes.push(e.to_string()),
     }
     match Trocador.quote(client, from, to, amount_from) {
         Ok(o) => q.offers.push(o),
@@ -841,6 +882,23 @@ pub fn load_sidecar(
         Ok((_, _, _, pt)) => serde_json::from_slice::<SwapStore>(&pt).unwrap_or_default(),
         Err(_) => SwapStore::default(),
     }
+}
+
+/// Load the swap sidecar for a write. A missing file is an empty store; a file that
+/// exists but cannot be decrypted or parsed is an error, so the caller never
+/// overwrites it with a store that lacks its records.
+pub fn try_load_sidecar(
+    wallet_path: &std::path::Path,
+    passphrase: &str,
+) -> crate::error::Result<SwapStore> {
+    let path = sidecar_path(wallet_path);
+    if !path.exists() {
+        return Ok(SwapStore::default());
+    }
+    let (_, _, _, pt) = crate::storage::read_encrypted_full(&path, passphrase)?;
+    serde_json::from_slice::<SwapStore>(&pt).map_err(|e| {
+        crate::error::WalletError::CorruptWalletFile(format!("swap sidecar: {e}"))
+    })
 }
 
 /// Write the swap sidecar, sealed under the wallet's passphrase (same format and

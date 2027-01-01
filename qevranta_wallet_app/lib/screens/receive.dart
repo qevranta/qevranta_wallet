@@ -5,6 +5,11 @@ import '../services/wallet_service.dart';
 import '../services/wallet_store.dart' show kDefaultCoin;
 import '../widgets/reveal.dart';
 
+enum _ReceiveMode { shielded, transparent, pq }
+
+// Only expose PQ receive in device-validation builds until receipt is verified.
+const _pqReceivePreview = bool.fromEnvironment('PQ_RECEIVE_PREVIEW');
+
 class ReceiveScreen extends StatefulWidget {
   /// The open wallet's coin ('zecnero' | 'zcash'). Passed in by Home, which
   /// already knows it, so the title and the coin-specific notes are right on
@@ -29,13 +34,64 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
   bool _busy = false;
 
   /// Which address the QR shows. Default remains the shielded one.
-  bool _showTransparent = false;
+  _ReceiveMode _mode = _ReceiveMode.shielded;
+  bool _pqAvailable = false;
+  String? _pqAddress;
+  bool get _showTransparent => _mode == _ReceiveMode.transparent;
 
   @override
   void initState() {
     super.initState();
     _loadCoin();
     _load();
+  }
+
+  Future<void> _checkPqAvailable() async {
+    try {
+      final available = await WalletService.pqReceiveAvailable();
+      if (mounted) setState(() => _pqAvailable = available);
+    } catch (_) {
+      // The preview stays hidden if the wallet is unavailable.
+    }
+  }
+
+  Future<void> _showPqAddress() async {
+    setState(() => _busy = true);
+    try {
+      var address = await WalletService.pqReceiveAddress(acceptReuse: false);
+      if (!mounted) return;
+      if (address == null) {
+        final accepted = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Reuse a public PQ address?'),
+            content: const Text(
+              'Anyone can link every payment to this address. PQ support is '
+              'experimental and has not been verified on a device. Use testnet only.',
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+              TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('I agree')),
+            ],
+          ),
+        );
+        if (!mounted || accepted != true) return;
+        address = await WalletService.pqReceiveAddress(acceptReuse: true);
+      }
+      if (!mounted) return;
+      if (address == null) {
+        setState(() => _pqAvailable = false);
+        return;
+      }
+      setState(() {
+        _pqAddress = address;
+        _mode = _ReceiveMode.pq;
+      });
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _load() async {
@@ -63,6 +119,7 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
     }
     // Keep the transparent view in step when it is the one being shown.
     if (_showTransparent && _caps.transparentPayments) await _loadTransparent();
+    if (mounted && _pqReceivePreview && _caps.transparentPayments) await _checkPqAvailable();
   }
 
   /// The current transparent receive address. Unlike the shielded one it is a
@@ -100,20 +157,33 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
     }
   }
 
-  Future<void> _toggleAddress() async {
-    if (!_caps.transparentPayments || _busy) return;
-    final next = !_showTransparent;
-    setState(() => _showTransparent = next);
-    if (next && _transparent.isEmpty) {
+  Future<void> _selectMode(_ReceiveMode next) async {
+    if (_busy || _mode == next) return;
+    if (next == _ReceiveMode.pq) {
+      await _showPqAddress();
+      return;
+    }
+    setState(() {
+      _mode = next;
+      if (next == _ReceiveMode.shielded) {
+        _status = 'Your shielded address. Refresh for another.';
+      } else if (next == _ReceiveMode.transparent) {
+        _status = 'Transparent address - anyone can see payments sent here.';
+      }
+    });
+    if (next == _ReceiveMode.transparent && _transparent.isEmpty) {
       await _loadTransparent();
-    } else if (!next) {
-      setState(() => _status = 'A new address for this payment. Refresh for another.');
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final String shown = _showTransparent ? _transparent : _address;
+    final isPq = _mode == _ReceiveMode.pq;
+    final String shown = switch (_mode) {
+      _ReceiveMode.shielded => _address,
+      _ReceiveMode.transparent => _transparent,
+      _ReceiveMode.pq => _pqAddress ?? '',
+    };
     final bool hasAddress = shown.isNotEmpty;
     return Scaffold(
       appBar: AppBar(
@@ -125,7 +195,8 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
             // Enabled whenever the screen is not busy, including after a
             // failed load (address empty). Before, an error left the button
             // dead until the user left the screen and came back.
-            onPressed: _busy ? null : _load,
+            // On the transparent view, refresh reloads that address, not a shielded one (item 123).
+            onPressed: _busy || isPq ? null : (_showTransparent ? _loadTransparent : _load),
           ),
         ],
       ),
@@ -133,6 +204,15 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
         child: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(mainAxisSize: MainAxisSize.min, children: [
+            if (isPq)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 12),
+                child: Text(
+                  'Testnet only. PQ payments are public. Confirmed PQ funds '
+                  'can only be spent using the experimental PQ option in Send.',
+                  textAlign: TextAlign.center,
+                ),
+              ),
             if (_busy && !hasAddress)
               const CircularProgressIndicator()
             else if (hasAddress) ...[
@@ -148,34 +228,34 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
             // Shielded / Transparent switch. ZEC only: ZMR has no transparent
             // receive address (its t-address is the mining payout in Settings).
             if (_caps.transparentPayments) ...[
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  SegmentedButton<bool>(
-                    segments: const [
-                      ButtonSegment(value: false, label: Text('Shielded')),
-                      ButtonSegment(value: true, label: Text('Transparent')),
-                    ],
-                    selected: {_showTransparent},
-                    onSelectionChanged: (_) => _toggleAddress(),
-                  ),
+              SegmentedButton<_ReceiveMode>(
+                segments: [
+                  const ButtonSegment(value: _ReceiveMode.shielded, label: Text('Shielded')),
+                  const ButtonSegment(value: _ReceiveMode.transparent, label: Text('Transparent')),
+                  if (_pqAvailable)
+                    const ButtonSegment(value: _ReceiveMode.pq, label: Text('PQ (experimental)')),
                 ],
+                selected: {_mode},
+                onSelectionChanged: _busy ? null : (modes) => _selectMode(modes.single),
               ),
               const SizedBox(height: 8),
               Text(
-                _showTransparent
-                    ? 'Transparent address. Anyone can see payments sent here. '
-                        'For privacy, prefer the shielded address.'
-                    : 'Shielded address. Payments to it are private. '
-                        'Use Transparent only when the payer cannot send to a shielded address.',
+                switch (_mode) {
+                  _ReceiveMode.pq => 'All payments to this reused address are publicly linked.',
+                  _ReceiveMode.transparent => 'Transparent address. Anyone can see payments sent here. '
+                      'For privacy, prefer the shielded address.',
+                  _ReceiveMode.shielded => 'Shielded address. Payments to it are private. '
+                      'Use Transparent only when the payer cannot send to a shielded address.',
+                },
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white54, fontSize: 11),
               ),
             ],
             const SizedBox(height: 16),
-            Text(_status,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white70, fontSize: 12)),
+            if (!isPq)
+              Text(_status,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white70, fontSize: 12)),
             // Mining-pool payouts exist only where the coin has a mining
             // coinbase flow (ZMR); ZEC has no such address.
             if (_caps.miningCoinbase) ...[

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::{DepositAddressKind, FINAL_CONFIRMATIONS};
+use super::{DepositAddressKind, SendRecord, Sent, FINAL_CONFIRMATIONS};
 use crate::error::{Result, WalletError};
 use crate::wallet::{Payment, Wallet};
 
@@ -80,7 +80,8 @@ pub fn new_token() -> String {
     hex::encode(b)
 }
 
-/// Reads the token file, creating it (mode 0600) with a fresh token when it does not exist.
+/// Reads the token file, creating it (mode 0600; on Windows the ACL is cut down to the current
+/// user) with a fresh token when it does not exist.
 pub fn load_or_create_token(path: &std::path::Path) -> Result<String> {
     match std::fs::read_to_string(path) {
         Ok(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
@@ -91,10 +92,40 @@ pub fn load_or_create_token(path: &std::path::Path) -> Result<String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let t = new_token();
             crate::storage::atomic_write(path, format!("{t}\n").as_bytes())?;
+            if let Err(e) = restrict_to_current_user(path) {
+                let _ = std::fs::remove_file(path);
+                return Err(e);
+            }
             Ok(t)
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// Windows has no file mode: replace the inherited ACL with one that grants only the current
+/// user, through `icacls` (part of Windows).
+#[cfg(windows)]
+fn restrict_to_current_user(path: &std::path::Path) -> Result<()> {
+    let user = std::env::var("USERNAME")
+        .map_err(|_| WalletError::Internal("USERNAME is not set".into()))?;
+    let out = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("{user}:(R,W)"))
+        .output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(WalletError::Internal(format!(
+        "could not restrict {} to the current user: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )))
+}
+
+#[cfg(not(windows))]
+fn restrict_to_current_user(_path: &std::path::Path) -> Result<()> {
+    Ok(())
 }
 
 /// Binds `opts.listen` and serves until `stop` is set. Blocks.
@@ -144,16 +175,22 @@ pub fn serve_on(
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
-                if shared.open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                let reserved = shared.open.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    (n < MAX_CONNECTIONS).then_some(n + 1)
+                });
+                if reserved.is_err() {
+                    // Written here on the accept thread, so bounded in time.
                     let mut s = stream;
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
                     let _ = respond(&mut s, 503, &json!({"error": "busy"}));
                     continue;
                 }
-                shared.open.fetch_add(1, Ordering::SeqCst);
+                let slot = Slot(shared.clone());
                 let shared = shared.clone();
                 std::thread::spawn(move || {
+                    let _slot = slot;
                     let _ = handle(stream, &shared);
-                    shared.open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -164,6 +201,15 @@ pub fn serve_on(
     }
     let _ = syncer.join();
     Ok(())
+}
+
+/// A connection slot in use; given back on drop, so also when the handler panics.
+struct Slot(Arc<Shared>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn sync_loop(shared: &Shared, interval: Duration) {
@@ -375,6 +421,17 @@ fn to_value<T: serde::Serialize>(v: &T) -> std::result::Result<Value, CallError>
     serde_json::to_value(v).map_err(|e| CallError::Wallet(WalletError::Internal(e.to_string())))
 }
 
+/// Broadcasts outside the wallet lock (item 9): the lock is taken again only to record the outcome.
+fn broadcast_unlocked(shared: &Shared, sent: Sent) -> Result<SendRecord> {
+    match sent {
+        Sent::Ready(r) => Ok(r),
+        Sent::Send(out) => {
+            let result = out.send();
+            lock(&shared.wallet).finish_send(out, result)
+        }
+    }
+}
+
 fn call(shared: &Shared, method: &str, p: &Value) -> std::result::Result<Value, CallError> {
     let minconf = || -> std::result::Result<u32, CallError> {
         Ok(opt_u32(p, "minconf")?.unwrap_or(shared.default_minconf))
@@ -407,9 +464,9 @@ fn call(shared: &Shared, method: &str, p: &Value) -> std::result::Result<Value, 
             Ok(json!({"total": all.len(), "offset": offset, "addresses": to_value(&page)?}))
         }
         "list_deposits" => {
-            let w = lock(&shared.wallet);
             let limit = opt_u32(p, "limit")?.unwrap_or(100) as usize;
-            to_value(&w.list_deposits(opt_str(p, "cursor")?, minconf()?, limit)?)
+            let snap = lock(&shared.wallet).deposit_snapshot()?;
+            to_value(&snap.page(opt_str(p, "cursor")?, minconf()?, limit)?)
         }
         "pending_deposits" => {
             let w = lock(&shared.wallet);
@@ -461,25 +518,25 @@ fn call(shared: &Shared, method: &str, p: &Value) -> std::result::Result<Value, 
                     memo,
                 });
             }
-            let mut w = lock(&shared.wallet);
-            let r = w.exchange_send(rid, &payments)?;
+            let sent = lock(&shared.wallet).prepare_send(rid, &payments)?;
+            let r = broadcast_unlocked(shared, sent)?;
             let mut v = to_value(&r)?;
             if let Some(o) = v.as_object_mut() {
                 o.remove("raw_hex");
             }
-            v["status"] = to_value(&w.tx_status(&r.txid))?;
+            v["status"] = to_value(&lock(&shared.wallet).tx_status(&r.txid))?;
             Ok(v)
         }
         "shield" => {
             let rid = req_str(p, "request_id")?;
             let max_inputs = opt_u32(p, "max_inputs")?.map(|n| n as usize);
-            let mut w = lock(&shared.wallet);
-            let r = w.exchange_shield(rid, max_inputs)?;
+            let sent = lock(&shared.wallet).prepare_shield(rid, max_inputs)?;
+            let r = broadcast_unlocked(shared, sent)?;
             let mut v = to_value(&r)?;
             if let Some(o) = v.as_object_mut() {
                 o.remove("raw_hex");
             }
-            v["status"] = to_value(&w.tx_status(&r.txid))?;
+            v["status"] = to_value(&lock(&shared.wallet).tx_status(&r.txid))?;
             Ok(v)
         }
         "tx_status" | "confirmations" => {

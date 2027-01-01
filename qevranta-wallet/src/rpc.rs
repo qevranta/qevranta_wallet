@@ -246,7 +246,7 @@ impl Health {
         let num = |keys: &[&str]| {
             keys.iter()
                 .find_map(|k| v.get(*k).and_then(Value::as_u64))
-                .map(|x| x as u32)
+                .and_then(|x| u32::try_from(x).ok())
         };
         Health {
             height: num(&["height", "blocks", "node_height"]),
@@ -588,7 +588,7 @@ impl Rpc {
         let v = self.blockchain_info()?;
         v.get("blocks")
             .and_then(Value::as_u64)
-            .map(|x| x as u32)
+            .and_then(|x| u32::try_from(x).ok())
             .ok_or_else(|| WalletError::Internal("getblockchaininfo without blocks".into()))
     }
 
@@ -634,7 +634,8 @@ impl Rpc {
         serde_json::from_value(v).map_err(|e| WalletError::Internal(format!("getrawmempool: {e}")))
     }
 
-    /// Broadcasts a raw transaction. "Already in the mempool" counts as success.
+    /// Broadcasts a raw transaction. "Already in the mempool" counts as success once
+    /// `getrawtransaction` returns it; otherwise the node's answer is not trusted.
     pub fn send_raw_transaction(&self, hex: &str, txid: &str) -> Result<String> {
         match self.call_once("sendrawtransaction", json!([hex])) {
             Ok(v) => v
@@ -644,7 +645,17 @@ impl Rpc {
             Err(WalletError::Rpc { message, .. })
                 if message.contains("already exists in mempool") =>
             {
-                Ok(txid.to_string())
+                let held = self
+                    .raw_transaction_verbose(txid)
+                    .ok()
+                    .and_then(|t| t.get("txid").and_then(Value::as_str).map(str::to_string));
+                if held.as_deref() == Some(txid) {
+                    Ok(txid.to_string())
+                } else {
+                    Err(WalletError::Internal(format!(
+                        "the node says {txid} is in its mempool, but getrawtransaction does not return it"
+                    )))
+                }
             }
             Err(e) => Err(e),
         }

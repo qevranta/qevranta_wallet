@@ -13,7 +13,9 @@ authoritative text is always the license file shipped with the component.
 | qevranta-core/ | Qevranta-authored service layer over qevranta-wallet | MIT | Qevranta code |
 | vendor/zcash_protocol/ | Upstream `zcash_protocol` 0.11.0, patched by Qevranta (see PROVENANCE.md) | MIT OR Apache-2.0 | Yes, vendored — see [PROVENANCE.md](PROVENANCE.md) |
 | vendor/zcash_primitives/ | Upstream `zcash_primitives` 0.31.1 | MIT OR Apache-2.0 | Yes, vendored |
-| vendor/zcash_address/ | Upstream `zcash_address` 0.14.1 | MIT OR Apache-2.0 | Yes, vendored |
+| vendor/zcash_address/ | Upstream `zcash_address` 0.15.1 | MIT OR Apache-2.0 | Yes, vendored |
+| qevranta-lightwalletd/ | Qevranta gRPC client for lightwalletd-compatible indexers (tonic, tokio); vendors the upstream lightwallet-protocol protos (v0.7.0, commit f32801f2), `protoc` from `protoc-bin-vendored` | MIT | Qevranta code |
+| qevranta-lightwalletd/ | Qevranta gRPC client for lightwalletd-compatible indexers; vendors the upstream lightwallet-protocol protos (v0.7.0, commit f32801f2), `protoc` from `protoc-bin-vendored` | MIT | Qevranta code |
 | Arti (arti-client 0.48.0, tor-rtcompat 0.48.0) | The Tor Project (crates.io) | MIT OR Apache-2.0 | No (crates.io) |
 | zcash_proofs, orchard, sapling-crypto, zcash_transparent, zcash_script, zcash_note_encryption | Electric Coin Company / Zcash community (crates.io) | MIT OR Apache-2.0 | No (crates.io) |
 | ureq, serde, serde_json, argon2, chacha20poly1305, zeroize | crates.io authors | MIT / Apache-2.0 (per crate) | No (crates.io) |
@@ -37,11 +39,11 @@ the Zcash family crates it belongs to. Both Rust workspaces pin them to the
 vendored copies with a `[patch.crates-io]` directive; see `Cargo.toml` at the
 repository root and in `qevranta_wallet_app/rust/Cargo.toml`:
 
-- `vendor/zcash_protocol/` — `zcash_protocol` 0.11.0, patched additively by
+- `vendor/zcash_protocol/` — `zcash_protocol` 0.12.1, patched additively by
   Qevranta (see [PROVENANCE.md](PROVENANCE.md) for authorship and
   `patches/` for the diffs)
-- `vendor/zcash_primitives/` — `zcash_primitives` 0.31.1
-- `vendor/zcash_address/` — `zcash_address` 0.14.1
+- `vendor/zcash_primitives/` — `zcash_primitives` 0.32.0
+- `vendor/zcash_address/` — `zcash_address` 0.15.1
 
 The wallet (`qevranta-wallet`) draws on the Zcash crates directly: `zcash_protocol`,
 `zcash_primitives`, `zcash_proofs`, `zcash_transparent`, `zcash_address`,
@@ -117,6 +119,6 @@ pub.dev licenses of their respective publishers.
 
 ---
 
-*Updated for the v0.3.0 release (ZEC + swap support). Re-run the license
-inventory after any dependency change and update the version-pinned entries
-above.*
+*Updated for the v0.3.1 release (lightwalletd compact-block sync, ZEC post-quantum
+transparent preview). Re-run the license inventory after any dependency change
+and update the version-pinned entries above.*

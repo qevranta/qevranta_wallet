@@ -1293,7 +1293,7 @@ fn orchard_spends_sign_and_finalize() {
             );
             assert!(
                 shown.contains(&grouped(
-                    &crate::orchard_pool::encode_orchard_only(crate::params::ZcashCoin::Zecnero, net, &orchard_recv(&to)),
+                    &crate::orchard_pool::encode_orchard_only(crate::params::ZcashCoin::Zecnero, net, &orchard_recv(&to)).unwrap(),
                     13
                 )),
                 "{shown}"

@@ -18,7 +18,12 @@ class ClipboardGuard {
     // claiming the clipboard holds a value it never received (a stale guard would
     // make the Send screen warn "clipboard differs" and make the 45s clear wipe a
     // clipboard we never wrote).
-    await Clipboard.setData(ClipboardData(text: value));
+    try {
+      await Clipboard.setData(ClipboardData(text: value));
+    } catch (_) {
+      // The platform refused the write: leave the record and the timer as they were.
+      return;
+    }
     _lastCopied = value;
     _clearTimer?.cancel();
     _clearTimer = Timer(const Duration(seconds: 45), () {
@@ -27,16 +32,23 @@ class ClipboardGuard {
       // newer copy's own timer is now responsible for the clipboard.
       final mine = _lastCopied;
       if (mine == null) return;
-      Clipboard.getData('text/plain').then((d) {
-        if (d?.text == mine) {
-          Clipboard.setData(const ClipboardData(text: ''));
-        }
-        // Retire the copy only if it is still the active one.
-        if (identical(mine, _lastCopied) || mine == _lastCopied) {
-          _lastCopied = null;
-        }
-      });
+      unawaited(_clearIfStill(mine));
     });
+  }
+
+  /// Clears the clipboard if it still holds [mine], then retires the record if it is still the
+  /// active copy. A platform error only ends the window (item 64).
+  static Future<void> _clearIfStill(String mine) async {
+    try {
+      final d = await Clipboard.getData('text/plain');
+      if (d?.text == mine) {
+        await Clipboard.setData(const ClipboardData(text: ''));
+      }
+    } catch (_) {
+      // Clipboard unavailable: the window simply ends.
+    } finally {
+      if (mine == _lastCopied) _lastCopied = null;
+    }
   }
 
   /// Clears what we copied, if the clipboard still holds it, and drops the

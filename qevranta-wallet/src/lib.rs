@@ -1,9 +1,12 @@
 //! Zecnero wallet: transparent, Sapling and Orchard, with keys, scanning and signing on this computer.
 //! See API.md for the stable public API.
 
+pub mod chain;
+pub mod compact;
 pub mod error;
 pub mod exchange;
 pub mod keys;
+pub mod mempool;
 pub mod multisig;
 pub mod orchard_pool;
 pub mod params;
@@ -19,6 +22,7 @@ pub mod viewkey;
 pub mod wallet;
 
 pub use error::{Result, WalletError};
+pub use chain::{BlockBody, ChainBlock, ChainSource, FullNodeSource, LightwalletdSource, TreeState};
 pub use keys::SeedPhrase;
 pub use params::{Network, COINBASE_MATURITY, ZECNERO_BRANCH_ID};
 pub use rpc::{Health, NodeMode, RpcConfig, PUBLIC_NODE_URL};
@@ -82,6 +86,7 @@ pub fn parse_zmr(s: &str) -> Result<u64> {
 pub fn display_text(s: &str) -> String {
     s.chars()
         .filter_map(|c| match c {
+            c if is_format(c) => None,
             c if !c.is_control() => Some(c),
             c if c.is_whitespace() => Some(' '),
             _ => None,
@@ -89,9 +94,24 @@ pub fn display_text(s: &str) -> String {
         .collect()
 }
 
+/// Unicode general category Cf (format characters): invisible, or changing how the text
+/// around them is shown (bidi overrides and isolates, zero-width characters, BOM, tags).
+fn is_format(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}'
+        | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_text_drops_format_characters() {
+        // Bidi override (U+202E), zero-width space (U+200B), BOM (U+FEFF).
+        assert_eq!(display_text("a\u{202e}b\u{200b}c\u{feff}d"), "abcd");
+    }
     #[test]
     fn display_text_drops_control_characters() {
         assert_eq!(

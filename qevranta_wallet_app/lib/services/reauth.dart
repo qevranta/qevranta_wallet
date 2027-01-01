@@ -24,6 +24,7 @@ class SendAuth {
   static Future<bool> confirm(
     BuildContext context, {
     required String amount,
+    required String ticker,
     required String recipient,
   }) async {
     // First and last characters of the recipient, so the authorisation
@@ -40,30 +41,48 @@ class SendAuth {
       if (secure == true) {
         return SystemUi.run(() => DeviceAuth.confirm(
               title: 'Confirm send',
-              body: 'Authorise sending $amount ZMR to $hint',
+              body: 'Authorise sending $amount $ticker to $hint',
             ));
       }
     }
     if (!context.mounted) return false;
-    return _passphraseDialog(context, amount, hint);
+    return _passphraseDialog(
+      context,
+      title: 'Confirm send',
+      text: 'Enter your wallet passphrase to authorise $amount $ticker '
+          'to $hint.',
+    );
+  }
+
+  /// Passphrase check before the wallet's node is changed. A node change redirects every
+  /// wallet query, so it needs the same check as a send. Always the wallet passphrase.
+  static Future<bool> confirmNodeChange(
+    BuildContext context, {
+    required String nodeUrl,
+  }) async {
+    if (!context.mounted) return false;
+    return _passphraseDialog(
+      context,
+      title: 'Confirm node change',
+      text: 'Enter your wallet passphrase to point the wallet at $nodeUrl.',
+    );
   }
 
   static Future<bool> _passphraseDialog(
-    BuildContext context,
-    String amount,
-    String recipientHint,
-  ) async {
+    BuildContext context, {
+    required String title,
+    required String text,
+  }) async {
     final c = TextEditingController();
     final entered = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Confirm send'),
+        title: Text(title),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Enter your wallet passphrase to authorise $amount ZMR '
-                'to $recipientHint.'),
+            Text(text),
             const SizedBox(height: 12),
             TextField(
               controller: c,
@@ -88,6 +107,10 @@ class SendAuth {
     );
     WidgetsBinding.instance.addPostFrameCallback((_) => c.dispose());
     if (entered == null || entered.isEmpty) return false;
-    return WalletService.verifyPassphrase(entered);
+    final error = await WalletService.verifyPassphrase(entered);
+    if (error != null && context.mounted) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(error)));
+    }
+    return error == null;
   }
 }

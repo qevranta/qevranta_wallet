@@ -7,7 +7,8 @@ import '../services/coin_caps.dart';
 import '../services/security.dart';
 import '../services/wallet_service.dart';
 import '../services/wallet_store.dart';
-import '../src/rust/api/simple.dart' show TxHistoryEntry, WalletBalance;
+import '../src/rust/api/simple.dart'
+    show PendingIncomingView, TxHistoryEntry, WalletBalance;
 import '../widgets/brand.dart';
 import '../widgets/reveal.dart';
 import '../widgets/tor_status.dart';
@@ -35,9 +36,17 @@ class _HomeScreenState extends State<HomeScreen> {
   TorSummary? _tor;
   List<TxHistoryEntry> _history = [];
 
+  /// Payments still in the mempool, from the indexer. Shown as unconfirmed and never added to
+  /// the balance: an unmined transaction can still be replaced or dropped.
+  List<PendingIncomingView> _pending = [];
+
   /// The open wallet's coin ('zecnero' | 'zcash'), for the ticker, the coin
   /// mark and the ZMR-only rows (mining/shield features do not exist for ZEC).
   String _coin = kDefaultCoin;
+
+  /// False until the open wallet's coin has been read. Coin-specific UI (the mark,
+  /// the notice) waits for it, so a ZEC wallet never flashes ZMR screens.
+  bool _coinLoaded = false;
 
   @override
   void initState() {
@@ -53,7 +62,12 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _loadCoin() async {
     try {
       final c = await WalletService.coin();
-      if (mounted) setState(() => _coin = c);
+      if (mounted) {
+        setState(() {
+          _coin = c;
+          _coinLoaded = true;
+        });
+      }
     } catch (_) {
       // No wallet open, or it cannot be read: keep the original-coin default.
     }
@@ -115,13 +129,17 @@ class _HomeScreenState extends State<HomeScreen> {
     _poll = Timer.periodic(const Duration(seconds: 2), (_) async {
       try {
         final p = await WalletService.scanProgress();
-        if (mounted) {
+        // Compact blocks come from the indexer, full blocks from the node. Read per tick, so
+        // the label follows a source change without a restart.
+        final viaIndexer = await WalletService.syncIndexerOn();
+        if (mounted && _busy) {
           final pct = p.target > 0
               ? ((p.scanned * 100) ~/ p.target).clamp(0, 100)
               : 0;
           setState(() {
-            _progress =
-                'Scanning block ${p.scanned} of ${p.target} ($pct%)';
+            _progress = viaIndexer
+                ? 'Scanning compact block ${p.scanned} of ${p.target} ($pct%)'
+                : 'Scanning block ${p.scanned} of ${p.target} ($pct%)';
             // The node is answering and blocks are flowing: the initial
             // "Connecting to node..." label is stale once scanning starts.
             if (p.target > 0 &&
@@ -130,17 +148,24 @@ class _HomeScreenState extends State<HomeScreen> {
             }
           });
         }
-      } catch (e) {
-        if (mounted && e.toString().contains('syncing')) {
+      } on SyncReconnectingException {
+        if (mounted && _busy) {
+          setState(() => _progress = 'Reconnecting to node over Tor…');
+        }
+      } on ScanBusyException {
+        if (mounted && _busy) {
           setState(() => _progress =
               'Syncing... (scanning blocks - first catch-up can take a while)');
         }
+      } catch (_) {
+        // Other poll errors are not shown: the next tick tries again.
       }
     });
   }
 
   Future<void> _sync() async {
     final block = await WalletService.killswitchBlocked();
+    if (!mounted) return;
     if (block != null) {
       // Tor that stopped or failed is started again here, so the user is not
       // left stuck on a dead state.
@@ -187,6 +212,10 @@ class _HomeScreenState extends State<HomeScreen> {
       } catch (_) {}
       await _autoShieldIfNeeded();
       await _refreshLocal();
+      // Only the indexer can say: with the node as the source this is an empty list, and
+      // the card does not show. Read after the sync, never on a plain screen build: it
+      // holds the stream open for a few seconds.
+      await _refreshPending();
     } on KillswitchException catch (e) {
       if (mounted) setState(() => _status = e.message);
     } catch (e) {
@@ -200,14 +229,16 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  String _fmtHist(TxHistoryEntry h) {
+  /// One history row's details. When the balance is hidden, the fee and the memo (which can
+  /// state amounts) are left out too.
+  String _fmtHist(TxHistoryEntry h, bool hidden) {
     final parts = <String>[];
     parts.add('${h.confirmations} confs');
     final hh = h.height;
     if (hh != null) parts.add('block $hh');
     final fee = h.fee;
-    if (fee != null) parts.add('fee $fee');
-    if (h.memos.isNotEmpty) {
+    if (fee != null && !hidden) parts.add('fee $fee');
+    if (h.memos.isNotEmpty && !hidden) {
       // Memo text is sender-supplied and can be arbitrarily long: truncate
       // it and label its origin, so the history row stays readable and it is
       // never mistaken for something this wallet produced.
@@ -226,8 +257,10 @@ class _HomeScreenState extends State<HomeScreen> {
     return parts.join('  |  ');
   }
 
+  /// Auto-shield moves mined coinbase, so it runs only for a coin with mining payouts
+  /// (ZMR). ZEC's transparent funds are shielded by hand, and Monero has no shielding.
   Future<void> _autoShieldIfNeeded() async {
-    if (!AutoShieldStore.load().enabled) return;
+    if (!_isZmr || !AutoShieldStore.load().enabled) return;
     try {
       await WalletService.shield();
       if (mounted) setState(() => _status = 'Shielded coinbase. Synced.');
@@ -246,7 +279,7 @@ class _HomeScreenState extends State<HomeScreen> {
     } on KillswitchException catch (e) {
       if (mounted) setState(() => _status = 'Not shielded. ${e.message}');
     } catch (e) {
-      if (mounted) setState(() => _status = 'Nothing to shield: $e');
+      if (mounted) setState(() => _status = 'Shield failed: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
       await _refreshLocal();
@@ -264,7 +297,7 @@ class _HomeScreenState extends State<HomeScreen> {
     } on KillswitchException catch (e) {
       if (mounted) setState(() => _status = 'Not shielded. ${e.message}');
     } catch (e) {
-      if (mounted) setState(() => _status = 'Nothing to shield: $e');
+      if (mounted) setState(() => _status = 'Shield failed: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
       await _refreshLocal();
@@ -344,7 +377,9 @@ class _HomeScreenState extends State<HomeScreen> {
               style: TextStyle(color: Colors.white70, fontSize: 12)),
           const SizedBox(height: 10),
           Row(children: [
-            CoinMark(coin: _coin, size: 32),
+            _coinLoaded
+                ? CoinMark(coin: _coin, size: 32)
+                : const SizedBox(width: 32, height: 32),
             const SizedBox(width: 12),
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -375,6 +410,9 @@ class _HomeScreenState extends State<HomeScreen> {
               'Pending',
               _amount(b.pending, hidden),
               'Change from your sends, not yet confirmed. Incoming payments appear once confirmed.'),
+          if (_caps.transparentPayments && (double.tryParse(b.pqReceived) ?? 0) > 0)
+            _balanceRow('Post-quantum transparent (experimental)', _amount(b.pqReceived, hidden),
+                'Confirmed funds, separate from the normal spendable balance.'),
           if (_isZmr) ...[
             // 100 is Zecnero's CoinbaseMaturity (spec A5.3), mirrored by
             // `COINBASE_MATURITY` in qevranta-wallet/src/params.rs. If that
@@ -410,6 +448,48 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ]),
       ),
+    );
+  }
+
+  /// Reads the mempool through the indexer. Only called after a sync: the read opens a
+  /// stream for a few seconds, so it must not run on every screen build. Keeps what is on
+  /// screen when the read fails or the wallet is busy.
+  Future<void> _refreshPending() async {
+    try {
+      final pending = await WalletService.pendingIncoming();
+      if (mounted) setState(() => _pending = pending);
+    } catch (_) {}
+  }
+
+  /// Incoming payments that are still in the mempool. Kept apart from the balance on
+  /// purpose: they are unconfirmed, can be replaced, and never reach the wallet's records.
+  Widget _pendingCard() {
+    final hidden = _balanceHidden;
+    final total = _pending.fold<double>(
+        0, (s, p) => s + (double.tryParse(p.amount) ?? 0));
+    final shown = total.toStringAsFixed(8);
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+          color: kCard, borderRadius: BorderRadius.circular(12)),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const Text('Incoming (unconfirmed)',
+            style: TextStyle(color: Colors.white70, fontSize: 12)),
+        const SizedBox(height: 6),
+        Text('${hidden ? '••••••' : shown} $_ticker',
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+        const SizedBox(height: 6),
+        Text(
+            'In the mempool, not mined yet. Not in the balance until it is in a block.',
+            style: const TextStyle(color: Colors.white54, fontSize: 11)),
+        const SizedBox(height: 8),
+        ..._pending.take(5).map((p) => Text(
+              hidden
+                  ? '${p.pool}  ••••••'
+                  : '${p.pool}  +${p.amount} $_ticker',
+              style: const TextStyle(fontSize: 12),
+            )),
+      ]),
     );
   }
 
@@ -505,6 +585,10 @@ class _HomeScreenState extends State<HomeScreen> {
             const Text('No balance yet. Press Sync to load it.',
                 style: TextStyle(color: Colors.white54, fontSize: 12)),
           const SizedBox(height: 16),
+          if (_pending.isNotEmpty) ...[
+            _pendingCard(),
+            const SizedBox(height: 16),
+          ],
           Container(
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
@@ -539,16 +623,18 @@ class _HomeScreenState extends State<HomeScreen> {
                   size: 18,
                 ),
                 title: Text(
-                  '${h.net.startsWith('-') ? '' : '+'}${h.net} $_ticker',
+                  _balanceHidden
+                      ? '•••••• $_ticker'
+                      : '${h.net.startsWith('-') ? '' : '+'}${h.net} $_ticker',
                   style: const TextStyle(fontSize: 13),
                 ),
-                subtitle: Text(_fmtHist(h),
+                subtitle: Text(_fmtHist(h, _balanceHidden),
                     style: const TextStyle(fontSize: 11, color: Colors.white54)),
               );
             }),
           ],
           const SizedBox(height: 32),
-          BrandNotice(coin: _coin),
+          if (_coinLoaded) BrandNotice(coin: _coin),
         ]),
       ),
     );

@@ -36,14 +36,19 @@ zcash_proofs = { version = "=0.32.0", default-features = false, features = ["loc
 zcash_note_encryption = "0.5.1"
 incrementalmerkletree = { version = "0.9", features = ["legacy-api"] }
 blake2b_simd = "1"
+secrecy = { version = "0.8", features = ["alloc"] }
 bech32 = "0.11"
 jubjub = "0.11"
-zcash_transparent = { version = "0.13", features = ["transparent-inputs"] }
+# Post-quantum transparent (ZIP 273 / ZIP 274, NU8, ZEC only): the signer comes from
+# zpq-blake2-160 (sign); zcash_transparent's pq-verification pulls the verifier and its
+# pq-signing feature the Bonsai signer. Both pure Rust.
+zcash_transparent = { version = "0.13", features = ["transparent-inputs", "pq-verification", "pq-signing"] }
+zpq-blake2-160 = { version = "0.4", features = ["sign"] }
 zcash_address = "0.15.1"
 # BIP-44 transparent key derivation (AccountPrivKey, NonHardenedChildIndex,
 # TransparentKeyScope) moved out of zcash_transparent into zcash_keys 0.18 in
 # the 0.32 stack. `transparent-inputs` is what gates AccountPrivKey.
-zcash_keys = { version = "0.18.1", features = ["transparent-inputs"] }
+zcash_keys = { version = "0.18.1", features = ["transparent-inputs", "pq-transparent"] }
 # Script interpreter and standard-script solver (already used by zcash_transparent); the
 # multisig tool runs each signed input through it before broadcasting.
 zcash_script = { version = "0.7", default-features = false, features = ["std", "signature-validation"] }
@@ -70,6 +75,9 @@ getrandom = { version = "0.4", features = ["sys_rng"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", default-features = false, features = ["json", "tls", "socks-proxy"] }
+# The compact-block source (Phase 2): a blocking gRPC client with its own internal tokio
+# runtime, so it never crosses an async boundary on the wallet's threads.
+qevranta-lightwalletd = { path = "../qevranta-lightwalletd" }
 base64 = "0.22"
 thiserror = "1"
 dirs = "5"
@@ -87,6 +95,13 @@ libc = "0.2"
 tempfile = "3"
 # regtest_multisig drives the CLI's hidden key prompt through a pseudo-terminal.
 libc = "0.2"
+# mempool tests build a decryptable Orchard output (a throwaway key, never a real wallet's).
+# orchard 0.17 takes its NonEmpty action list from nonempty 0.11, and the test's randomizer
+# is a pallas scalar from pasta_curves (same version orchard uses).
+nonempty = "0.11"
+pasta_curves = "0.6"
+# orchard 0.17 takes its R: Rng from rand_core 0.10 (rand 0.8 in [dependencies] is 0.6).
+rand_core = "0.10"
 
 # [patch.crates-io] intentionally NOT declared here: a patch table in a non-root manifest is
 # ignored by cargo ("patch for the non root package will be ignored"). Both vendored crates

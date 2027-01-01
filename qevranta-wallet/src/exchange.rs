@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{Result, WalletError};
-use crate::rpc::Rpc;
+use crate::rpc::{Rpc, RpcConfig};
 use crate::sapling::REORG_DEPTH;
 use crate::viewkey::ViewScope;
 use crate::wallet::{Payment, Wallet};
@@ -119,6 +119,36 @@ pub struct SendRecord {
     /// Set when the node definitely rejected the transaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected: Option<String>,
+}
+
+/// A send recorded under its request id, to broadcast outside the wallet lock (item 9).
+pub enum Outgoing {
+    /// Recorded now: broadcast it, then `finish_send` with the outcome.
+    New {
+        rpc: RpcConfig,
+        signed: crate::wallet::SignedTransaction,
+        record: SendRecord,
+    },
+    /// Recorded earlier and still pending: broadcast it again; `finish_send` changes nothing.
+    Resend { rpc: RpcConfig, record: SendRecord },
+}
+
+impl Outgoing {
+    /// The broadcast itself: needs no wallet.
+    pub fn send(&self) -> Result<String> {
+        match self {
+            Outgoing::New { rpc, signed, .. } => signed.send(rpc),
+            Outgoing::Resend { rpc, record } => Rpc::new(rpc.clone())
+                .and_then(|r| r.send_raw_transaction(&record.raw_hex, &record.txid))
+                .map(|_| record.txid.clone()),
+        }
+    }
+}
+
+/// What a send request needs: its record (already there), or a broadcast.
+pub enum Sent {
+    Ready(SendRecord),
+    Send(Outgoing),
 }
 
 /// The exchange part of the wallet file (absent in files that never used it).
@@ -548,7 +578,9 @@ impl Wallet {
             };
             let fallback = match self.shielded_unified_address(j) {
                 Ok(a) if a.index.map(u128::from) == Some(j) => a.address,
-                _ => crate::orchard_pool::encode_orchard_only(crate::params::ZcashCoin::Zecnero, net, &addr),
+                // Blank, never hex, if the receiver cannot be encoded.
+                _ => crate::orchard_pool::encode_orchard_only(crate::params::ZcashCoin::Zecnero, net, &addr)
+                    .unwrap_or_default(),
             };
             push(
                 "orchard",
@@ -566,6 +598,22 @@ impl Wallet {
         out
     }
 
+}
+
+/// What `list_deposits` reads, copied out under the wallet's lock so the node is asked
+/// without it (item 10). It is the wallet as it was at the copy.
+pub struct DepositSnapshot {
+    rpc: RpcConfig,
+    scanned: u32,
+    tip_hash: String,
+    all_deposits: Vec<Deposit>,
+}
+
+impl DepositSnapshot {
+    fn deposits(&self) -> Vec<Deposit> {
+        self.all_deposits.clone()
+    }
+
     /// The node's hashes at `heights` (None where it has no block), and its tip. Fails with
     /// `NotSynced` unless the node's block at the wallet's scanned height is the one the
     /// wallet scanned: then the wallet's view up to its scanned height is the node's chain.
@@ -574,17 +622,9 @@ impl Wallet {
         rpc: &Rpc,
         heights: &[u32],
     ) -> Result<(u32, HashMap<u32, Option<String>>)> {
-        let st = self
-            .data
-            .sapling
-            .as_ref()
-            .ok_or_else(|| WalletError::NotSynced("no scan yet".into()))?;
-        let tip = st.tip.as_ref().ok_or_else(|| {
-            WalletError::NotSynced("the wallet has not scanned any blocks yet".into())
-        })?;
         let mut calls: Vec<(&str, Value)> = vec![
             ("getblockcount", json!([])),
-            ("getblockhash", json!([tip.height])),
+            ("getblockhash", json!([self.scanned])),
         ];
         for h in heights {
             calls.push(("getblockhash", json!([h])));
@@ -594,16 +634,17 @@ impl Wallet {
             res.next()
                 .expect("asked")?
                 .as_u64()
-                .ok_or_else(|| WalletError::Internal("getblockcount".into()))? as u32;
+                .ok_or_else(|| WalletError::Internal("getblockcount".into()))?;
+        let count = u32::try_from(count).map_err(|_| WalletError::Internal("getblockcount out of range".into()))?;
         let at_tip = res
             .next()
             .expect("asked")
             .ok()
             .and_then(|v| v.as_str().map(str::to_string));
-        if at_tip.as_deref() != Some(tip.block_hash.as_str()) {
+        if at_tip.as_deref() != Some(self.tip_hash.as_str()) {
             return Err(WalletError::NotSynced(format!(
                 "the node's chain changed at or below block {} since the wallet scanned it; the next sync catches up",
-                tip.height
+                self.scanned
             )));
         }
         let mut map = HashMap::new();
@@ -616,7 +657,7 @@ impl Wallet {
     /// Deposits after `cursor` with at least `minconf` confirmations, at most `limit`
     /// (API v4.2). Needs the node (block hashes for the cursors). See the module docs for
     /// the guarantees.
-    pub fn list_deposits(
+    pub fn page(
         &self,
         cursor: Option<&str>,
         minconf: u32,
@@ -632,14 +673,7 @@ impl Wallet {
             .filter(|c| !c.is_empty())
             .map(Cursor::parse)
             .transpose()?;
-        let st = self
-            .data
-            .sapling
-            .as_ref()
-            .ok_or_else(|| WalletError::NotSynced("no scan yet".into()))?;
-        let scanned = st.scanned_height().ok_or_else(|| {
-            WalletError::NotSynced("the wallet has not scanned any blocks yet".into())
-        })?;
+        let scanned = self.scanned;
         let horizon = (scanned + 1).saturating_sub(minconf);
         let mut page = DepositPage {
             deposits: vec![],
@@ -652,7 +686,7 @@ impl Wallet {
             catching_up: false,
             reorg: None,
         };
-        let rpc = Rpc::new(self.data.rpc.clone())?;
+        let rpc = Rpc::new(self.rpc.clone())?;
         let mut want = vec![];
         if let Some(c) = &cursor {
             want.push(c.height);
@@ -736,6 +770,39 @@ impl Wallet {
             );
         }
         Ok(page)
+    }
+
+}
+
+impl Wallet {
+    /// Copies what `list_deposits` reads, under the lock. Ask the node with `page` after
+    /// releasing it (item 10).
+    pub fn deposit_snapshot(&self) -> Result<DepositSnapshot> {
+        let st = self
+            .data
+            .sapling
+            .as_ref()
+            .ok_or_else(|| WalletError::NotSynced("no scan yet".into()))?;
+        let tip = st.tip.as_ref().ok_or_else(|| {
+            WalletError::NotSynced("the wallet has not scanned any blocks yet".into())
+        })?;
+        Ok(DepositSnapshot {
+            rpc: self.data.rpc.clone(),
+            scanned: tip.height,
+            tip_hash: tip.block_hash.clone(),
+            all_deposits: self.deposits(),
+        })
+    }
+
+    /// Deposits after `cursor` with at least `minconf` confirmations, in one call, for a
+    /// caller that holds the wallet (see `DepositSnapshot::page`).
+    pub fn list_deposits(
+        &self,
+        cursor: Option<&str>,
+        minconf: u32,
+        limit: usize,
+    ) -> Result<DepositPage> {
+        self.deposit_snapshot()?.page(cursor, minconf, limit)
     }
 
     /// Deposits with fewer than `minconf` confirmations (a snapshot, no cursor; they can
@@ -970,8 +1037,8 @@ impl Wallet {
                 }
                 return c;
             }
-            Err(e) => {
-                c.reason = Some(e.to_string());
+            Err(_) => {
+                c.reason = Some(format!("not a valid address on {} {net}", self.coin_name()));
                 return c;
             }
             Ok(None) => {}
@@ -986,7 +1053,9 @@ impl Wallet {
                     "a transparent address: exchange withdrawals pay Sapling or unified addresses only".into()
                 });
             }
-            Err(e) => c.reason = Some(e.to_string()),
+            Err(_) => {
+                c.reason = Some(format!("not a valid address on {} {net}", self.coin_name()));
+            }
         }
         c
     }
@@ -1022,6 +1091,18 @@ impl Wallet {
     /// expired nor rejected, broadcasts exactly the same transaction again. The same id with
     /// different payments is refused. Refused on a watch-only wallet.
     pub fn exchange_send(&mut self, request_id: &str, payments: &[Payment]) -> Result<SendRecord> {
+        match self.prepare_send(request_id, payments)? {
+            Sent::Ready(r) => Ok(r),
+            Sent::Send(out) => {
+                let result = out.send();
+                self.finish_send(out, result)
+            }
+        }
+    }
+
+    /// The first half of `exchange_send`: records the transaction, so the caller can
+    /// broadcast it without the wallet lock, then calls `finish_send` (item 9).
+    pub fn prepare_send(&mut self, request_id: &str, payments: &[Payment]) -> Result<Sent> {
         self.require_spend("a withdrawal needs a spending key")?;
         let rid = checked_request_id(request_id)?;
         let norm: Vec<Payment> = payments
@@ -1043,12 +1124,11 @@ impl Wallet {
                     "request_id {rid} was already used for different payments"
                 )));
             }
-            self.rebroadcast_if_pending(&r);
-            return Ok(r);
+            return Ok(self.repeat(r));
         }
         let preview = self.preview_send_many_shielded(&norm)?;
         let signed = self.sign_send(&preview)?;
-        self.record_then_broadcast(rid, norm, false, preview.fee, signed)
+        Ok(Sent::Send(self.record_pending(rid, norm, false, preview.fee, signed)?))
     }
 
     /// Shields mature transparent coins, mined coinbase included, into the wallet's own
@@ -1062,6 +1142,17 @@ impl Wallet {
         request_id: &str,
         max_inputs: Option<usize>,
     ) -> Result<SendRecord> {
+        match self.prepare_shield(request_id, max_inputs)? {
+            Sent::Ready(r) => Ok(r),
+            Sent::Send(out) => {
+                let result = out.send();
+                self.finish_send(out, result)
+            }
+        }
+    }
+
+    /// The first half of `exchange_shield`, as `prepare_send` is for `exchange_send`.
+    pub fn prepare_shield(&mut self, request_id: &str, max_inputs: Option<usize>) -> Result<Sent> {
         self.require_spend("shielding needs a spending key")?;
         let rid = checked_request_id(request_id)?;
         if let Some(r) = self.data.exchange.sends.get(rid).cloned() {
@@ -1070,8 +1161,7 @@ impl Wallet {
                     "request_id {rid} was already used for a withdrawal"
                 )));
             }
-            self.rebroadcast_if_pending(&r);
-            return Ok(r);
+            return Ok(self.repeat(r));
         }
         let preview = self.shield_impl(
             None,
@@ -1079,28 +1169,32 @@ impl Wallet {
             max_inputs.unwrap_or(crate::tx::MAX_INPUTS),
         )?;
         let signed = self.sign_send(&preview)?;
-        self.record_then_broadcast(rid, vec![], true, preview.fee, signed)
+        Ok(Sent::Send(self.record_pending(rid, vec![], true, preview.fee, signed)?))
     }
 
-    /// Broadcasts a recorded transaction again while it is pending. Its outcome changes
-    /// nothing here: a refusal now may only mean it is already mined (and not scanned yet),
-    /// so only the chain decides (`tx_status`: mined, or expired).
-    fn rebroadcast_if_pending(&self, r: &SendRecord) {
+    /// A repeated request: while the transaction is pending, it is broadcast again. Its
+    /// outcome changes nothing: a refusal now may only mean it is already mined (and not
+    /// scanned yet), so only the chain decides (`tx_status`: mined, or expired).
+    fn repeat(&self, r: SendRecord) -> Sent {
         if self.tx_status(&r.txid).status == "pending" {
-            let _ = Rpc::new(self.data.rpc.clone())
-                .and_then(|rpc| rpc.send_raw_transaction(&r.raw_hex, &r.txid));
+            Sent::Send(Outgoing::Resend {
+                rpc: self.data.rpc.clone(),
+                record: r,
+            })
+        } else {
+            Sent::Ready(r)
         }
     }
 
-    /// Records a signed transaction under `rid` in the wallet file, then broadcasts it.
-    fn record_then_broadcast(
+    /// Records a signed transaction under `rid` in the wallet file, for the caller to broadcast.
+    fn record_pending(
         &mut self,
         rid: &str,
         payments: Vec<Payment>,
         shield: bool,
         fee: u64,
         signed: crate::wallet::SignedTransaction,
-    ) -> Result<SendRecord> {
+    ) -> Result<Outgoing> {
         let record = SendRecord {
             request_id: rid.to_string(),
             txid: signed.txid.clone(),
@@ -1118,7 +1212,20 @@ impl Wallet {
             .insert(rid.to_string(), record.clone());
         self.keep_for_rebroadcast(&signed);
         self.save()?;
-        let result = signed.send(&self.data.rpc);
+        Ok(Outgoing::New {
+            rpc: self.data.rpc.clone(),
+            signed,
+            record,
+        })
+    }
+
+    /// Applies a broadcast outcome to a send from `prepare_send` or `prepare_shield`.
+    pub fn finish_send(&mut self, out: Outgoing, result: Result<String>) -> Result<SendRecord> {
+        let (signed, record) = match out {
+            Outgoing::Resend { record, .. } => return Ok(record),
+            Outgoing::New { signed, record, .. } => (signed, record),
+        };
+        let rid = record.request_id.clone();
         self.record_broadcast(&signed, &result)?;
         match result {
             // Refused by the node, or before it (HTTP 413): `record_broadcast` has freed the
@@ -1147,6 +1254,21 @@ mod tests {
     use super::*;
 
     use std::str::FromStr;
+
+    /// Records `signed` under `rid`, broadcasts it and applies the outcome, as the two
+    /// halves of `exchange_send` do with the wallet lock released in between.
+    fn record_then_broadcast(
+        w: &mut Wallet,
+        rid: &str,
+        payments: Vec<Payment>,
+        shield: bool,
+        fee: u64,
+        signed: crate::wallet::SignedTransaction,
+    ) -> Result<SendRecord> {
+        let out = w.record_pending(rid, payments, shield, fee, signed)?;
+        let result = out.send();
+        w.finish_send(out, result)
+    }
 
     #[test]
     fn cursor_roundtrip_and_order() {
@@ -1474,6 +1596,8 @@ mod tests {
             )],
             ironwood_tree: "000000".into(),
             ironwood_notes: vec![],
+            pq_coins: None,
+            pq_history: false,
         });
         st.note_blocks.insert(12, "ab".repeat(32));
         let d = w.deposits();
@@ -1600,7 +1724,7 @@ mod tests {
         w.data.rpc =
             crate::rpc::RpcConfig::custom(&crate::rpc::tests::fake_node(vec![(413, page.into())]))
                 .unwrap();
-        let r = w.record_then_broadcast("w1", vec![], false, p.fee, signed);
+        let r = record_then_broadcast(&mut w, "w1", vec![], false, p.fee, signed);
         assert!(matches!(r, Err(WalletError::TooLarge(_))), "{r:?}");
         assert_eq!(w.local_balance().spendable, 100_000_000);
         let s = w.tx_status(&txid);
@@ -1639,12 +1763,12 @@ mod tests {
         let p = w.preview_sweep(to).unwrap();
         assert_eq!(p.inputs, 2);
         let signed = w.sign_send(&p).unwrap();
-        let r = w.record_then_broadcast("w1", vec![], false, p.fee, signed);
+        let r = record_then_broadcast(&mut w, "w1", vec![], false, p.fee, signed);
         assert!(matches!(r, Err(WalletError::Rpc { .. })), "{r:?}");
         assert_eq!(w.input_cap(), 2);
         let p = w.preview_sweep(to).unwrap();
         let signed = w.sign_send(&p).unwrap();
-        let r = w.record_then_broadcast("w2", vec![], false, p.fee, signed);
+        let r = record_then_broadcast(&mut w, "w2", vec![], false, p.fee, signed);
         assert!(matches!(r, Err(WalletError::TooLarge(_))), "{r:?}");
         assert_eq!(w.input_cap(), 1);
         let p = w.preview_shield().unwrap();

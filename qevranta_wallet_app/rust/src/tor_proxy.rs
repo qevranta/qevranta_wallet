@@ -26,34 +26,40 @@ pub fn tor_proxy() -> Option<String> {
     Some(format!("socks5://{user}:{pass}@127.0.0.1:{port}"))
 }
 
-/// A SOCKS URL username/password component: URL-safe token characters only,
-/// so a credential never needs escaping and never appears as host/port.
-fn is_plain_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
 /// Removes the proxy credentials from an error string before it crosses the
 /// FFI to Dart. Errors from ureq can embed the proxied URL, and every proxy
 /// URL carries the per-session user:pass, which must never reach the UI.
 pub fn redact(s: &str) -> String {
+    const SCHEME: &str = "socks5://";
     let (user, pass) = crate::tor_embedded_abi::socks_creds();
     let mut out = s.to_string();
+    // The live pair is replaced wherever it appears, whatever its characters.
+    // An empty secret is skipped: replacing "" would insert the marker everywhere.
     for secret in [pass, user] {
-        if is_plain_token(&secret) {
+        if !secret.is_empty() {
             out = out.replace(&secret, "[redacted]");
         }
     }
-    // Also scrub any user:pass@ pattern wholesale, in case the string was
-    // captured before the latest rotation.
-    if let Some(at) = out.find('@') {
-        if let Some(scheme_end) = out.find("socks5://") {
-            let cred_start = scheme_end + "socks5://".len();
-            if at > cred_start && !out[cred_start..at].is_empty() {
-                out.replace_range(cred_start..at, "[redacted]@");
+    // Scrub every socks5://userinfo@ in the string, not only the first, in case
+    // the text was captured before the latest credential rotation. The userinfo
+    // ends at the last '@' before the next '/', whitespace or quote.
+    let mut result = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(pos) = rest.find(SCHEME) {
+        let after = pos + SCHEME.len();
+        result.push_str(&rest[..after]);
+        let tail = &rest[after..];
+        let end = tail
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace() || c == '"' || c == '\'')
+            .unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(at) => {
+                result.push_str("[redacted]@");
+                rest = &tail[at + 1..];
             }
+            None => rest = tail,
         }
     }
-    out
+    result.push_str(rest);
+    result
 }

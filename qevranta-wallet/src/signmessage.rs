@@ -6,6 +6,7 @@
 //! zecnero-pool checks these for payout address registrations (`src/register.rs`).
 
 use base64::Engine;
+use ripemd::Ripemd160;
 use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 use secp256k1::{Message, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
@@ -82,7 +83,6 @@ pub fn recover_address(
     } else {
         key.serialize_uncompressed().to_vec()
     };
-    use ripemd::Ripemd160;
     let h: [u8; 20] = Ripemd160::digest(Sha256::digest(&ser)).into();
     Some(encode_p2pkh(coin, network, &h))
 }

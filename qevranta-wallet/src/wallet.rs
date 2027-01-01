@@ -100,6 +100,15 @@ pub(crate) struct WalletData {
     #[serde(default = "default_coin")]
     pub(crate) coin: crate::params::ZcashCoin,
     pub(crate) rpc: RpcConfig,
+    /// Where the Sapling scan reads blocks from. Absent in older files: the node.
+    #[serde(default)]
+    pub(crate) sync_source: crate::chain::SyncSource,
+    /// The user's own indexer (`.onion` only), when set. `None` uses the hosted one.
+    #[serde(default)]
+    pub(crate) sync_indexer_url: Option<String>,
+    /// Index 0 was issued after the user agreed that PQ payments are publicly linked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pq_issued_with_consent: bool,
     next_external: u32,
     next_internal: u32,
     #[serde(default)]
@@ -204,9 +213,24 @@ pub struct Balance {
     /// (the Testnet from NU2). Not in `shielded_spendable` or `total` (v4.4).
     #[serde(default)]
     pub sapling_frozen: Zatoshis,
-    /// The sum of every part above (spendable, immature, coinbase-shield-only, pending in and
-    /// out, shielded): the wallet's whole balance, not only what can be spent now.
+    /// Confirmed ZIP 273 outputs tracked by this wallet, currently receive-only.
+    #[serde(default)]
+    pub pq_received: Zatoshis,
+    /// The combined legacy and shielded balance, excluding frozen and receive-only PQ funds.
     pub total: Zatoshis,
+}
+
+/// One transaction read by [`Wallet::show_transaction`]; not stored.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ShownTransaction {
+    /// The txid, lowercase display hex.
+    pub txid: String,
+    /// The height the indexer reports; `None` while unmined.
+    pub height: Option<u32>,
+    /// The raw transaction's size in bytes.
+    pub size: usize,
+    /// What the transaction pays this wallet (may be empty).
+    pub incoming: Vec<crate::mempool::PendingIncoming>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -405,6 +429,11 @@ enum PlanKind {
         change_index: Option<u32>,
     },
     Shielded(crate::shield::ShieldedPlan),
+    Pq {
+        plan: tx::pq::Plan,
+        dest: keys::Destination,
+        change_index: u32,
+    },
 }
 
 struct PreviewState {
@@ -598,10 +627,15 @@ impl Wallet {
         rpc: RpcConfig,
         birthday: u32,
     ) -> Result<Wallet> {
-        let seed = SeedPhrase::parse(words)?;
-        let mut w = Self::init_with(crate::params::ZcashCoin::Zecnero, path, passphrase, network, rpc, &seed, Some(birthday.max(1)))?;
-        let _ = w.sync();
-        Ok(w)
+        Self::restore_for_with_birthday(
+            crate::params::ZcashCoin::Zecnero,
+            path,
+            passphrase,
+            words,
+            network,
+            rpc,
+            Some(birthday),
+        )
     }
 
     /// As `restore_with_birthday` (birthday 1 when `None`), without the first sync: the
@@ -635,25 +669,22 @@ impl Wallet {
         seed: &SeedPhrase,
         birthday: Option<u32>,
     ) -> Result<Wallet> {
-        crate::params::check_coin_constants(coin)?;
-        crate::params::ZcashParams::new(coin, network).ensure_supported()?;
-        crate::params::ZcashParams::new(coin, network).ensure_coin_live()?;
+        check_coin_live(coin, network)?;
         rpc.validate()?;
         if passphrase.is_empty() {
             return Err(WalletError::Internal("passphrase must not be empty".into()));
         }
-        if path.exists() {
-            return Err(WalletError::FileExists(path.to_path_buf()));
-        }
+        ensure_absent(path)?;
         let lock = storage::lock_wallet(path)?;
-        if path.exists() {
-            return Err(WalletError::FileExists(path.to_path_buf()));
-        }
+        ensure_absent(path)?;
         let data = WalletData {
             seed_phrase: seed.phrase().to_string(),
             network,
             coin,
             rpc,
+            sync_source: crate::chain::SyncSource::default(),
+            sync_indexer_url: None,
+            pq_issued_with_consent: false,
             next_external: 1,
             next_internal: 0,
             imported: vec![],
@@ -665,7 +696,7 @@ impl Wallet {
             exchange: Default::default(),
         };
         // New wallet: nothing can have been paid to it before the current tip, so scanning
-        // starts there â€” rounded back to the nearest 1000 so a small reorg or a tip read
+        // starts there — rounded back to the nearest 1000 so a small reorg or a tip read
         // that is one block behind cannot skip the activation block.
         //
         // The tip is REQUIRED for a new wallet (birthday = None): if it cannot be read we
@@ -734,26 +765,23 @@ impl Wallet {
         key: &str,
         birthday: u32,
     ) -> Result<Wallet> {
-        crate::params::check_coin_constants(coin)?;
-        crate::params::ZcashParams::new(coin, network).ensure_supported()?;
-        crate::params::ZcashParams::new(coin, network).ensure_coin_live()?;
+        check_coin_live(coin, network)?;
         rpc.validate()?;
         let decoded = crate::viewkey::decode(coin, network, key)?;
         if passphrase.is_empty() {
             return Err(WalletError::Internal("passphrase must not be empty".into()));
         }
-        if path.exists() {
-            return Err(WalletError::FileExists(path.to_path_buf()));
-        }
+        ensure_absent(path)?;
         let lock = storage::lock_wallet(path)?;
-        if path.exists() {
-            return Err(WalletError::FileExists(path.to_path_buf()));
-        }
+        ensure_absent(path)?;
         let data = WalletData {
             seed_phrase: String::new(),
             network,
             coin,
             rpc,
+            sync_source: crate::chain::SyncSource::default(),
+            sync_indexer_url: None,
+            pq_issued_with_consent: false,
             next_external: 0,
             next_internal: 0,
             imported: vec![],
@@ -798,10 +826,19 @@ impl Wallet {
             (None, Some(w)) if w.encoding == "sapling-extfvk" => Some(w.viewing_key.clone()),
             _ => None,
         };
+        // An implicit PQ mapping delegates issuance. Before consent, export the
+        // original shielded UIVK. A chain with Sapling also needs that fallback
+        // because ZIP 273 does not allow Sapling beside PQ in a UIVK.
+        let mut export_view = self.view.to_incoming();
+        if !self.is_watch_only()
+            && (!self.data.pq_issued_with_consent || self.view.sapling_dfvk().is_some())
+        {
+            export_view.pq_receivers = None;
+        }
         Ok(crate::viewkey::ViewingKeyExport {
             network: net,
             ufvk: self.view.encode_ufvk(self.data.coin, net),
-            uivk: self.view.encode_uivk(self.data.coin, net)?,
+            uivk: export_view.encode_uivk(self.data.coin, net)?,
             sapling_extfvk,
             sapling_uivk: self.view.encode_sapling_uivk(self.data.coin, net),
             sapling_ivk: self.view.encode_sapling_ivk(self.data.coin, net),
@@ -809,8 +846,7 @@ impl Wallet {
     }
 
     pub fn open(path: &Path, passphrase: &str) -> Result<Wallet> {
-        let (coin, w) = Self::open_checked(path, passphrase, None)?;
-        let _ = coin;
+        let (_, w) = Self::open_checked(path, passphrase, None)?;
         Ok(w)
     }
 
@@ -856,12 +892,18 @@ impl Wallet {
                 });
             }
         }
-        crate::params::check_coin_constants(hdr_coin)?;
-        crate::params::ZcashParams::new(hdr_coin, net).ensure_supported()?;
-        crate::params::ZcashParams::new(hdr_coin, net).ensure_coin_live()?;
+        check_coin_live(hdr_coin, net)?;
         let mut w = Wallet::from_data(path, passphrase, data, lock)?;
         if version < storage::VERSION {
             w.migrate_from(version)?;
+        }
+        // A file written with weaker Argon2id settings than the current defaults is re-sealed
+        // now, under the current settings. Best effort: the wallet is already open and the
+        // file is intact, so a failed write (read-only media, say) leaves it as it was.
+        if let Ok(kdf) = storage::file_kdf(path) {
+            if storage::kdf_below_current(&kdf) {
+                let _ = w.save();
+            }
         }
         Ok((hdr_coin, w))
     }
@@ -924,13 +966,15 @@ impl Wallet {
                 let seed = SeedPhrase::parse(&data.seed_phrase)?.to_seed();
                 let s = crate::sapling::SaplingKeys::from_seed(data.coin, data.network, &seed[..]);
                 let o = crate::orchard_pool::OrchardKeys::from_seed(data.coin, data.network, &seed[..])?;
+                // ZEC only: the ZIP 333 index-0 post-quantum receiver (Initial restrictions).
+                let pq = crate::viewkey::ViewingKeys::seed_pq_receivers(data.coin, data.network, &seed[..])?;
                 // A network without Sapling (Mainnet) scans, exports and makes addresses with
                 // the Orchard key only. The Sapling spending key is still derived: the builder
                 // takes it for its outgoing viewing keys, and it never pays or receives there.
                 let view = if crate::params::CoinPolicy::new(data.coin, data.network).sapling_allowed_at(1) {
-                    crate::viewkey::ViewingKeys::full(s.dfvk.clone(), o.fvk.clone())
+                    crate::viewkey::ViewingKeys::full_with_pq(s.dfvk.clone(), o.fvk.clone(), pq)
                 } else {
-                    crate::viewkey::ViewingKeys::orchard_only(o.fvk.clone())
+                    crate::viewkey::ViewingKeys::orchard_only_with_pq(o.fvk.clone(), pq)
                 };
                 (Some(s), Some(o), view)
             }
@@ -1026,9 +1070,13 @@ impl Wallet {
                 hex::decode(&hexs)
                     .map_err(|_| WalletError::CorruptWalletFile("imported key".into()))?,
             );
-            let mut kb = [0u8; 32];
+            // File data: refuse a wrong length instead of panicking in copy_from_slice.
+            if b.len() != 32 {
+                return Err(WalletError::CorruptWalletFile("imported key".into()));
+            }
+            let mut kb = Zeroizing::new([0u8; 32]);
             kb.copy_from_slice(&b);
-            let sk = SecretKey::from_secret_bytes(kb)
+            let sk = SecretKey::from_secret_bytes(*kb)
                 .map_err(|_| WalletError::CorruptWalletFile("imported key".into()))?;
             b.zeroize();
             let mut hexs = hexs;
@@ -1043,9 +1091,12 @@ impl Wallet {
         Ok(())
     }
 
-    fn insert_key(&mut self, sk: SecretKey, kind: AddressKind, index: Option<u32>) -> String {
+    fn insert_key(&mut self, mut sk: SecretKey, kind: AddressKind, index: Option<u32>) -> String {
         let addr = keys::address_of(self.data.coin, self.data.network, &sk);
-        if !self.keys.contains_key(&addr) {
+        if self.keys.contains_key(&addr) {
+            // Not stored: erase the duplicate before it is dropped.
+            sk.non_secure_erase();
+        } else {
             self.order.push(addr.clone());
             self.keys.insert(addr.clone(), KeyEntry { sk, kind, index });
         }
@@ -1072,8 +1123,15 @@ impl Wallet {
         }
     }
 
+    /// True when `passphrase` is this wallet's passphrase. The check runs the wallet
+    /// file's Argon2id KDF and AEAD open, not a compare against the passphrase copy held
+    /// in memory, so every guess costs the full KDF.
+    pub fn verify_passphrase(&self, passphrase: &str) -> Result<bool> {
+        storage::verify_passphrase(&self.path, passphrase)
+    }
+
     pub fn reveal_seed(&self, passphrase: &str) -> Result<SeedPhrase> {
-        if !subtle_eq::ct_eq(passphrase.as_bytes(), self.passphrase.as_bytes()) {
+        if !self.verify_passphrase(passphrase)? {
             return Err(WalletError::WrongPassphrase);
         }
         self.require_spend("there is no seed to show")?;
@@ -1112,12 +1170,154 @@ impl Wallet {
 
     pub fn set_rpc_config(&mut self, rpc: RpcConfig) -> Result<()> {
         rpc.validate()?;
-        if rpc != self.data.rpc {
+        let old = std::mem::replace(&mut self.data.rpc, rpc);
+        if let Err(e) = self.save() {
+            // The file still records the old node: keep memory matching it.
+            self.data.rpc = old;
+            return Err(e);
+        }
+        if self.data.rpc != old {
             self.node = None;
             self.genesis_ok = false;
         }
-        self.data.rpc = rpc;
-        self.save()
+        Ok(())
+    }
+
+    /// Where the Sapling scan reads blocks from. `Lightwalletd` is the Qevranta indexer, which
+    /// is offered for Zecnero Mainnet only while it is experimental. The node stays the
+    /// authority for the tip, the branch check and sending either way. Saved with the wallet;
+    /// on refusal or a failed save nothing changes.
+    pub fn set_sync_source(&mut self, source: crate::chain::SyncSource) -> Result<()> {
+        if source == crate::chain::SyncSource::Lightwalletd {
+            if crate::chain::default_indexer_url(self.data.coin, self.data.network).is_none() {
+                return Err(WalletError::Internal(format!(
+                    "no indexer is hosted for {:?} on {:?}",
+                    self.data.coin, self.data.network
+                )));
+            }
+            // Selected only when the indexer is reachable, in step with the node, and on
+            // the wallet's chain. The node's tip is read here, so a dead node also refuses.
+            let rpc = crate::rpc::Rpc::new(self.data.rpc.clone())?;
+            let node_tip = rpc.block_count()?;
+            let indexer = crate::chain::LightwalletdSource::for_configured(
+                self.data.sync_indexer_url.as_deref(),
+                self.data.rpc.socks_proxy_url.as_deref(),
+                self.data.coin,
+                self.data.network,
+            )?;
+            let problems = indexer.health(node_tip);
+            if !problems.is_empty() {
+                return Err(WalletError::Internal(format!(
+                    "the indexer is not usable: {}",
+                    problems.join("; ")
+                )));
+            }
+        }
+        let old = std::mem::replace(&mut self.data.sync_source, source);
+        if let Err(e) = self.save() {
+            // The file still records the old source: keep memory matching it.
+            self.data.sync_source = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn sync_source(&self) -> crate::chain::SyncSource {
+        self.data.sync_source
+    }
+
+    /// The user's own indexer address, or `None` for the hosted one. Checked with
+    /// [`crate::chain::validate_custom_indexer`] before anything changes, and saved with the
+    /// wallet; on refusal or a failed save nothing changes. Takes effect at the next sync.
+    pub fn set_sync_indexer_url(&mut self, url: Option<&str>) -> Result<()> {
+        let checked = match url {
+            Some(u) => Some(crate::chain::validate_custom_indexer(u)?),
+            None => None,
+        };
+        let old = std::mem::replace(&mut self.data.sync_indexer_url, checked.clone());
+        if let Err(e) = self.save() {
+            // The file still records the old address: keep memory matching it.
+            self.data.sync_indexer_url = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn sync_indexer_url(&self) -> Option<&str> {
+        self.data.sync_indexer_url.as_deref()
+    }
+
+    // ------------------------------------------------------------------ mempool
+
+    /// What the mempool's unmined transactions pay this wallet, read from the indexer.
+    ///
+    /// Transient by design: nothing is saved, the balance and the history do not include it,
+    /// and the exchange figures keep counting only mined payments. An unmined transaction can
+    /// be replaced or never be mined, so a payment is only reported here while it waits.
+    ///
+    /// Only the indexer path can answer (the node's RPC has no mempool stream this wallet
+    /// uses); with the node as the source the list is empty. A transaction already in the
+    /// scan's state (mined while the mempool still held it) is left out. The stream and the
+    /// transcription are bounded, so a server that floods it costs at most one window.
+    pub fn pending_incoming(&self) -> Result<Vec<crate::mempool::PendingIncoming>> {
+        if self.data.sync_source != crate::chain::SyncSource::Lightwalletd {
+            return Ok(vec![]);
+        }
+        let indexer = crate::chain::LightwalletdSource::for_configured(
+            self.data.sync_indexer_url.as_deref(),
+            self.data.rpc.socks_proxy_url.as_deref(),
+            self.data.coin,
+            self.data.network,
+        )?;
+        let tip = indexer.tip()?;
+        let branch = crate::params::branch_id_for(self.data.coin, self.data.network, tip);
+        let raw = indexer.mempool_snapshot()?;
+        let mut ours = crate::mempool::pending_incoming_all(
+            &self.view,
+            self.data.coin,
+            self.data.network,
+            branch,
+            &raw,
+        );
+        // A payment that is already in the scan's state is not pending any more.
+        if let Some(st) = &self.data.sapling {
+            ours.retain(|p| !st.txs.contains_key(&p.txid));
+        }
+        Ok(ours)
+    }
+
+    /// One transaction by its txid, read from the indexer, for a show-transaction screen.
+    ///
+    /// Shows what the transaction pays this wallet (pool, value, address, memo) and the height
+    /// the indexer reports (`None` while unmined). The bytes are checked against the txid
+    /// asked for ([`LightwalletdSource::transaction`]). Read-only: nothing is saved. Only the
+    /// indexer path can answer; with the node as the source this is refused.
+    pub fn show_transaction(&self, txid: &str) -> Result<ShownTransaction> {
+        if self.data.sync_source != crate::chain::SyncSource::Lightwalletd {
+            return Err(WalletError::Internal(
+                "transactions are shown from the indexer: turn on the indexer in settings".into(),
+            ));
+        }
+        let indexer = crate::chain::LightwalletdSource::for_configured(
+            self.data.sync_indexer_url.as_deref(),
+            self.data.rpc.socks_proxy_url.as_deref(),
+            self.data.coin,
+            self.data.network,
+        )?;
+        let (height, branch, raw) = indexer.transaction(txid)?;
+        let incoming = crate::mempool::pending_incoming(
+            &self.view,
+            self.data.coin,
+            self.data.network,
+            branch,
+            &raw,
+        )?;
+        Ok(ShownTransaction {
+            txid: txid.trim().to_ascii_lowercase(),
+            height,
+            size: raw.len(),
+            incoming,
+        })
     }
 
     /// With auto-sync on (the default), `balance`, `history`, the previews and
@@ -1136,7 +1336,7 @@ impl Wallet {
     }
 
     /// Opt in to spending mature transparent coinbase into transparent outputs, for this
-    /// session only (never saved). Mainnet consensus forbids this (Zcash Â§7.1.2), so it is
+    /// session only (never saved). Mainnet consensus forbids this (Zcash §7.1.2), so it is
     /// off by default on every network and mined coins must be shielded first. Zecnero's
     /// Testnet (zecnerod 19a186671) and a Regtest node configured with
     /// `should_allow_unshielded_coinbase_spends = true` accept it. Mainnet refuses the
@@ -1554,10 +1754,14 @@ impl Wallet {
             .iter()
             .filter(|a| self.keys[*a].kind == AddressKind::Receive)
             .collect();
+        // Same choice as `receive_address`, which is the address the non-sync path hands out:
+        // the first unused one. When every one is used, `receive_address` derives a new one, so
+        // this returns the newest used one as the stand-in (nothing is derived or saved here).
         let t = receive
             .iter()
             .find(|a| !used.contains(**a))
             .or(receive.last())
+            // A wallet is created with a receive address, and only the keys it holds are kept.
             .expect("at least one receive address");
         let shielded = if self.sapling_allowed() {
             self.sapling_address()?
@@ -1639,6 +1843,8 @@ impl Wallet {
             coin: self.data.coin,
             network: self.data.network,
             rpc: self.data.rpc.clone(),
+            sync_source: self.data.sync_source,
+            sync_indexer_url: self.data.sync_indexer_url.clone(),
             check_genesis: !self.genesis_ok,
             known: self.all_addresses(),
             lookahead,
@@ -1664,7 +1870,7 @@ impl Wallet {
     /// quick. Results of a round started before a rescan or a node change are dropped.
     /// API v3.
     pub fn finish_sync(&mut self, out: SyncOutcome) -> Result<SyncReport> {
-        if out.rpc != self.data.rpc {
+        if out.rpc != self.data.rpc || out.sync_source != self.data.sync_source {
             return Err(WalletError::Internal(
                 "the node settings changed during the sync; sync again".into(),
             ));
@@ -1761,8 +1967,10 @@ impl Wallet {
 
         let mut scanned_done = false;
         if out.sapling_gen == self.sapling_gen {
-            let before = self.data.sapling.as_ref().and_then(|s| s.scanned_height());
-            if out.sapling.scanned_height() != before
+            let before = self.data.sapling.as_ref().and_then(|s| s.tip.as_ref());
+            let after = out.sapling.tip.as_ref();
+            if before.map(|p| (p.height, &p.block_hash, &p.pq_coins))
+                != after.map(|p| (p.height, &p.block_hash, &p.pq_coins))
                 || self.data.sapling.as_ref().map(|s| s.txs.len()) != Some(out.sapling.txs.len())
             {
                 changed = true;
@@ -1998,6 +2206,7 @@ impl Wallet {
             None => self.address_index_from(0)?,
         };
         let j = self.address_index_from(current.max(st.next_diversifier.saturating_sub(1)) + 1)?;
+        // Set for any wallet that reaches here: `sapling_allowed` above implies the state exists.
         let st = self.data.sapling.as_mut().expect("checked above");
         st.next_diversifier = j + 1;
         st.current_diversifier = Some(j);
@@ -2064,6 +2273,42 @@ impl Wallet {
             path: Some(path),
             label: None,
         })
+    }
+
+    /// Whether a seeded ZEC wallet can issue a PQ address from its scan state.
+    pub fn pq_receive_available(&self) -> bool {
+        let coin = self.data.coin;
+        let network = self.data.network;
+        let Some(point) = self.data.sapling.as_ref().and_then(|s| s.tip.as_ref()) else {
+            return false;
+        };
+        !self.is_watch_only()
+            && self.view.pq_receivers.is_some()
+            && point.pq_coins.is_some()
+            && crate::params::pq_active(coin, network, point.height)
+            && crate::params::pq_active(coin, network, self.chain_tip())
+    }
+
+    /// Issue the stable ZIP 333 index-0 address. The caller must obtain consent
+    /// to publicly linked payments before setting `accept_reuse`.
+    pub fn pq_receive_address(&mut self, accept_reuse: bool) -> Result<Option<String>> {
+        if !self.pq_receive_available() || (!accept_reuse && !self.data.pq_issued_with_consent) {
+            return Ok(None);
+        }
+        let Some(pq) = &self.view.pq_receivers else {
+            return Ok(None);
+        };
+        // Orchard index 0 may already have appeared in a shielded address. A
+        // PQ-only UA both avoids linking it and ensures the test pays the PQ pool.
+        let address = crate::orchard_pool::encode_pq_unified(self.data.coin, self.data.network, None, None, pq, 0)?;
+        if !self.data.pq_issued_with_consent {
+            self.data.pq_issued_with_consent = true;
+            if let Err(e) = self.save() {
+                self.data.pq_issued_with_consent = false;
+                return Err(e);
+            }
+        }
+        Ok(Some(address))
     }
 
     /// A unified address with fresh shielded receivers: moves to the next address index and
@@ -2249,6 +2494,11 @@ impl Wallet {
             .filter(z_pending)
             .map(|p| p.ironwood_change)
             .sum();
+        b.pq_received = z
+            .and_then(|s| s.tip.as_ref())
+            .and_then(|p| p.pq_coins.as_ref())
+            .map(|coins| coins.iter().fold(0u64, |sum, c| sum.saturating_add(c.value)))
+            .unwrap_or(0);
         b.total = b.spendable
             + b.immature
             + b.coinbase_shield_only
@@ -2302,7 +2552,8 @@ impl Wallet {
             if !seen.insert(info.txid.clone()) {
                 continue;
             }
-            out.push(self.entry(info, &ours, t_txs, notes, onotes, inotes, tip));
+            let pq = z_txs.get(&info.txid).and_then(|t| t.pq.as_ref());
+            out.push(self.entry(info, &ours, t_txs, notes, onotes, inotes, tip, pq));
         }
         // Our own sends not seen in a block yet.
         let own_z = self
@@ -2313,7 +2564,9 @@ impl Wallet {
         let own_o = self
             .view
             .orchard_change_address()
-            .map(|a| crate::orchard_pool::encode_orchard_only(self.data.coin, self.data.network, &a))
+            .and_then(|a| {
+                crate::orchard_pool::encode_orchard_only(self.data.coin, self.data.network, &a).ok()
+            })
             .unwrap_or_default();
         for p in &self.data.pending {
             if seen.contains(&p.txid) {
@@ -2355,6 +2608,7 @@ impl Wallet {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn entry(
         &self,
         t: &TxInfo,
@@ -2364,9 +2618,11 @@ impl Wallet {
         onotes: &[crate::orchard_pool::OrchardNoteRec],
         inotes: &[crate::orchard_pool::OrchardNoteRec],
         tip: u32,
+        pq: Option<&crate::sapling::PqActivity>,
     ) -> HistoryEntry {
         let id = &t.txid;
-        let mut received = 0i64;
+        let pending = self.data.pending.iter().find(|p| &p.txid == id);
+        let mut received = pq.map_or(0, |p| p.received as i64);
         let mut out_total = 0i64;
         let mut counterparties = vec![];
         for (v, a) in &t.outputs {
@@ -2379,7 +2635,19 @@ impl Wallet {
         }
         // An input is ours only if it spends an output of one of our transactions (every
         // transaction paying our addresses is on file).
-        let mut spent = 0i64;
+        let pq_spent = pq.map_or(0, |p| p.spent) as i64;
+        let pq_tx = pq.is_some() || t.pq.is_some();
+        // Compact blocks omit the legacy legs. For our own PQ sends the persisted
+        // preview supplies the change (and any self-payment) until RPC fills them in.
+        if t.compact && pq_spent > 0 {
+            if let Some(p) = pending {
+                received += p.change as i64;
+                if ours.contains(&p.to) {
+                    received += p.amount as i64;
+                }
+            }
+        }
+        let mut spent = pq_spent;
         let mut in_total = 0i64;
         let mut all_ours = !t.coinbase;
         for (ptx, n) in &t.inputs {
@@ -2434,13 +2702,13 @@ impl Wallet {
         // counts as ours only if we spent notes in this transaction. Both pools produce a
         // non-zero value balance (Orchard spendable, Ironwood receiving new value from
         // Nu6.3, ZIP 258), so check both.
-        let o_our_spends_i = inotes
+        let i_our_spends = inotes
             .iter()
             .filter(|n| n.spent_in.as_deref() == Some(id.as_str()))
             .count();
         let our_orchard_family =
             onotes.iter().filter(|n| n.spent_in.as_deref() == Some(id.as_str())).count()
-                + o_our_spends_i;
+                + i_our_spends;
         if (t.orchard_value_balance > 0 || t.ironwood_value_balance > 0)
             && our_orchard_family == 0
         {
@@ -2459,7 +2727,15 @@ impl Wallet {
             .filter_map(|m| crate::sapling::memo_text(m))
             .filter(|m| !m.is_empty())
             .collect();
-        let fee = if all_ours && (in_total > 0 || t.sapling_spends > 0 || our_orchard_family > 0) {
+        let fee = if pq_tx {
+            if spent > 0 || z_spent > 0 {
+                t.pq.as_ref().and_then(|p| p.fee)
+                    .or_else(|| pq.and_then(|p| p.fee))
+                    .or_else(|| pending.filter(|_| pq_spent > 0).map(|p| p.fee))
+            } else {
+                None
+            }
+        } else if !t.compact && all_ours && (in_total > 0 || t.sapling_spends > 0 || our_orchard_family > 0) {
             let f = in_total - out_total
                 + t.sapling_value_balance
                 + t.orchard_value_balance
@@ -2477,7 +2753,7 @@ impl Wallet {
                 }
             }
         }
-        if let Some(p) = self.data.pending.iter().find(|p| &p.txid == id) {
+        if let Some(p) = pending {
             if spent + z_spent > 0
                 && !p.to.is_empty()
                 && !counterparties.contains(&p.to)
@@ -2502,6 +2778,75 @@ impl Wallet {
     }
 
     // ------------------------------------------------------------------ sending
+
+    fn pq_spendable_coins(&self) -> &[crate::sapling::PqCoin] {
+        self.data.sapling.as_ref()
+            .and_then(|s| s.tip.as_ref())
+            .and_then(|p| p.pq_coins.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// Explicit opt-in to spending confirmed ZIP 333 coins on Zcash testnet.
+    /// Pays a legacy transparent address; any change goes to a fresh internal
+    /// transparent address. PQ coins are never selected by ordinary sends.
+    pub fn preview_send_pq(&mut self, to: &str, amount: Zatoshis) -> Result<SendPreview> {
+        self.require_spend("PQ spending needs a wallet seed")?;
+        if self.data.coin != crate::params::ZcashCoin::Zcash || self.data.network != Network::Testnet {
+            return Err(WalletError::Refused("experimental PQ spending requires Zcash testnet".into()));
+        }
+        let dest = keys::parse_destination(self.data.coin, self.data.network, to)?;
+        self.sync_if_auto()?;
+        self.check_send_gate()?;
+        let target = self.chain_tip() + 1;
+        let expiry = self.expiry_for(target, true)?;
+        tx::pq::check_branch(self.data.coin, self.data.network, target, expiry)?;
+        if !self.pq_receive_available() {
+            return Err(WalletError::Refused("sync through NU8 before spending PQ coins".into()));
+        }
+        if self.data.sapling.as_ref().and_then(|s| s.scanned_height()) != Some(self.chain_tip()) {
+            return Err(WalletError::NotSynced("PQ checkpoint is not at the node tip; sync again".into()));
+        }
+        let seed = self.seed()?;
+        let (_, public_key) = crate::viewkey::ViewingKeys::seed_pq_signer(self.data.network, &seed[..])?;
+        let change_index = self.data.next_internal;
+        let sk = keys::derive_secret(self.data.coin, self.data.network, &seed[..], Chain::Internal, change_index)?;
+        let change_address = keys::address_of(self.data.coin, self.data.network, &sk);
+        let change_dest = keys::Destination::P2pkh(keys::hash160(&keys::pubkey_of(&sk)));
+        let locked = self.locked();
+        let coins = self.pq_spendable_coins().iter()
+            .filter(|c| !locked.contains(&tx::pq::lock_key(c)))
+            .cloned().collect();
+        let plan = tx::pq::select(coins, &public_key, &dest.to_transparent(), &change_dest.to_transparent(),
+            amount, target, expiry, self.input_cap)?;
+        let mut id = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut id);
+        let preview = SendPreview {
+            id: hex::encode(id),
+            to: to.trim().to_string(),
+            amount: plan.amount,
+            fee: plan.fee,
+            change: plan.change,
+            change_address: (plan.change > 0).then_some(change_address),
+            inputs: plan.inputs.len() as u32,
+            total_in: tx::sum_zat(plan.inputs.iter().map(|c| c.value))?,
+            dust_added_to_fee: 0,
+            is_sweep: false,
+            expiry_height: expiry,
+            kind: "pq".into(),
+            memo: None,
+            notes: 0,
+            orchard_notes: 0,
+            own_pool: String::new(),
+            recipients: vec![],
+        };
+        self.previews.insert(preview.id.clone(), PreviewState {
+            preview: preview.clone(),
+            kind: PlanKind::Pq { plan, dest, change_index },
+            created: now(),
+            target_height: target,
+        });
+        Ok(preview)
+    }
 
     /// Send from transparent funds. `to` may be a transparent or a Sapling address; a
     /// Sapling recipient makes this a t->z transaction whose change is shielded.
@@ -2629,7 +2974,7 @@ impl Wallet {
                 spendable: 0,
             });
         }
-        let total: u64 = coins.iter().map(|c| c.value).sum();
+        let total = tx::sum_zat(coins.iter().map(|c| c.value))?;
         let target = self.chain_tip() + 1;
         let orchard_to = matches!(recipient, crate::shield::Recipient::Orchard { .. });
         let shape = crate::shield::Shape {
@@ -2699,7 +3044,7 @@ impl Wallet {
     ///
     /// The selector is the authority on which inputs are spent and what the
     /// fee is, so the max is found by letting it select: request an amount,
-    /// read the fee of the resulting plan, and subtract it â€” repeating until
+    /// read the fee of the resulting plan, and subtract it — repeating until
     /// the requested amount and the resulting plan settle on the same figure
     /// (a sweep plan has no change, so `amount + fee == total_in`).
     pub fn preview_send_max_shielded(&mut self, to: &str, memo: Option<&str>) -> Result<SendPreview> {
@@ -2711,37 +3056,57 @@ impl Wallet {
         let notes = self.sapling_notes_now();
         let onotes = self.orchard_notes_now();
         let inotes = self.ironwood_notes_now();
-        let total: u64 = notes.iter().map(|n| n.value).sum::<u64>()
-            + onotes.iter().map(|n| n.value).sum::<u64>()
-            + inotes.iter().map(|n| n.value).sum::<u64>();
+        let total = tx::sum_zat(
+            notes
+                .iter()
+                .map(|n| n.value)
+                .chain(onotes.iter().map(|n| n.value))
+                .chain(inotes.iter().map(|n| n.value)),
+        )?;
         if total == 0 {
             return Err(WalletError::InsufficientFunds {
                 needed: 1,
                 spendable: 0,
             });
         }
-        // Fixed point: amount = total_in - fee - change for the plan that
-        // spends everything. `select_shielded` is the authority on which
-        // inputs are picked and the fee, so start from the whole balance and
-        // let it converge.
+        // Fixed point: amount = total_in - fee for the plan that spends
+        // everything. `select_shielded` is the authority on which inputs are
+        // picked and the fee. Starting at the whole balance can't pay the fee,
+        // so a shortfall error steps the amount down by that shortfall and the
+        // loop converges from there (item: send max).
         let mut amount = total;
         let mut plan: Option<crate::shield::ShieldedPlan> = None;
         for _ in 0..8 {
             if amount < tx::DUST {
                 break;
             }
-            let p = self.select_shielded(
+            let p = match self.select_shielded(
                 &[],
                 &notes,
                 &onotes,
                 &inotes,
                 Some(recipient.clone()),
                 amount,
+            ) {
+                Ok(p) => p,
+                Err(WalletError::InsufficientFunds { needed, spendable })
+                    if needed > spendable =>
+                {
+                    // A plan from an earlier step is for a larger amount: drop it.
+                    plan = None;
+                    amount = amount.saturating_sub(needed - spendable);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let total_in = tx::sum_zat(
+                p.t_inputs
+                    .iter()
+                    .map(|c| c.value)
+                    .chain(p.notes.iter().map(|n| n.value))
+                    .chain(p.orchard_notes.iter().map(|n| n.value))
+                    .chain(p.ironwood_notes.iter().map(|n| n.value)),
             )?;
-            let total_in: u64 = p.t_inputs.iter().map(|c| c.value).sum::<u64>()
-                + p.notes.iter().map(|n| n.value).sum::<u64>()
-                + p.orchard_notes.iter().map(|n| n.value).sum::<u64>()
-                + p.ironwood_notes.iter().map(|n| n.value).sum::<u64>();
             // Max sendable with this shape: everything in, minus fee, no change.
             let max = total_in.saturating_sub(p.fee);
             let converged = max == amount;
@@ -2906,9 +3271,13 @@ impl Wallet {
         sn.truncate(rest.min(sn.len()));
         let rest = rest.saturating_sub(sn.len());
         on.truncate(rest.min(on.len()));
-        let total: u64 = coins.iter().map(|c| c.value).sum::<u64>()
-            + sn.iter().map(|n| n.value).sum::<u64>()
-            + on.iter().map(|n| n.value).sum::<u64>();
+        let total = tx::sum_zat(
+            coins
+                .iter()
+                .map(|c| c.value)
+                .chain(sn.iter().map(|n| n.value))
+                .chain(on.iter().map(|n| n.value)),
+        )?;
         if total == 0 {
             return Err(WalletError::InsufficientFunds {
                 needed: 1,
@@ -3063,7 +3432,7 @@ impl Wallet {
                 spendable: 0,
             });
         }
-        let total: u64 = notes.iter().map(|n| n.value).sum();
+        let total = tx::sum_zat(notes.iter().map(|n| n.value))?;
         let shape = crate::shield::Shape {
             sapling_spends: notes.len(),
             orchard_outputs: 1,
@@ -3102,6 +3471,10 @@ impl Wallet {
         })
     }
 
+    // Item 44 (design): this path caps inputs by count only (`max_inputs`, `tx::MAX_INPUTS`),
+    // not by serialized size. The Ironwood path (`preview_shield_to_ironwood`) sizes its inputs
+    // with `inputs_that_fit`. MAX_INPUTS keeps a shield under zecnerod's largest transaction
+    // at the usual note sizes; a too-large refusal from the node halves the session cap.
     pub(crate) fn shield_impl(
         &mut self,
         from: Option<String>,
@@ -3157,14 +3530,14 @@ impl Wallet {
                 .cmp(&a.value)
                 .then(a.outpoint_key().cmp(&b.outpoint_key()))
         });
-        coins.truncate(max_inputs.clamp(1, self.input_cap));
+        coins.truncate(max_inputs.min(self.input_cap).max(1));
         if coins.is_empty() {
             return Err(WalletError::InsufficientFunds {
                 needed: 1,
                 spendable: 0,
             });
         }
-        let total: u64 = coins.iter().map(|c| c.value).sum();
+        let total = tx::sum_zat(coins.iter().map(|c| c.value))?;
         let shape = crate::shield::Shape {
             t_inputs: coins.len(),
             sapling_outputs: usize::from(pool == crate::shield::Pool::Sapling),
@@ -3216,7 +3589,9 @@ impl Wallet {
             crate::shield::Pool::Orchard | crate::shield::Pool::Ironwood => self
                 .view
                 .orchard_change_address()
-                .map(|a| crate::orchard_pool::encode_orchard_only(self.data.coin, self.data.network, &a))
+                .and_then(|a| {
+                    crate::orchard_pool::encode_orchard_only(self.data.coin, self.data.network, &a).ok()
+                })
                 .unwrap_or_default(),
         }
     }
@@ -3253,10 +3628,10 @@ impl Wallet {
                     memo_hex: memo_hex()?,
                 });
             }
-            if !self.sapling_allowed() {
-                return Err(self.refuse_sapling_recipient(to));
-            }
             if let Some(sa) = r.sapling {
+                if !self.sapling_allowed() {
+                    return Err(self.refuse_sapling_recipient(to));
+                }
                 return Ok(crate::shield::Recipient::Sapling {
                     address: crate::sapling::encode_address(self.data.coin, self.data.network, &sa),
                     memo_hex: memo_hex()?,
@@ -3372,6 +3747,16 @@ impl Wallet {
         // Orchard notes first when paying Orchard and not Sapling: that keeps value inside
         // one pool where it can.
         let orchard_first = pays_orchard && !pays_sapling;
+        // What the wallet holds, before the inputs are cut to `input_cap`: the balance an
+        // "insufficient funds" error reports.
+        let available = tx::sum_zat(
+            coins
+                .iter()
+                .map(|c| c.value)
+                .chain(notes.iter().map(|n| n.value))
+                .chain(onotes.iter().map(|n| n.value))
+                .chain(inotes.iter().map(|n| n.value)),
+        )?;
         let mut cs = coins.to_vec();
         cs.sort_by(|a, b| {
             b.value
@@ -3409,9 +3794,6 @@ impl Wallet {
             .collect();
         os.sort_by(|a, b| b.value().cmp(&a.value()).then(a.nullifier().cmp(b.nullifier())));
         os.truncate(self.input_cap);
-        let available: u64 = cs.iter().map(|c| c.value).sum::<u64>()
-            + ns.iter().map(|n| n.value).sum::<u64>()
-            + os.iter().map(|n| n.value()).sum::<u64>();
         let mut plan = crate::shield::ShieldedPlan {
             t_inputs: vec![],
             notes: vec![],
@@ -3587,12 +3969,16 @@ impl Wallet {
             change: plan.change,
             change_address,
             inputs: plan.t_inputs.len() as u32,
-            total_in: plan.t_inputs.iter().map(|c| c.value).sum::<u64>()
-                + plan.notes.iter().map(|n| n.value).sum::<u64>()
-                + plan.orchard_notes.iter().map(|n| n.value).sum::<u64>()
-                // Ironwood notes are spent in their own bundle (ZIP 258): count them
-                // too, or a ZEC send from Ironwood under-reports its input total.
-                + plan.ironwood_notes.iter().map(|n| n.value).sum::<u64>(),
+            // Ironwood notes are spent in their own bundle (ZIP 258): count them
+            // too, or a ZEC send from Ironwood under-reports its input total.
+            total_in: tx::sum_zat(
+                plan.t_inputs
+                    .iter()
+                    .map(|c| c.value)
+                    .chain(plan.notes.iter().map(|n| n.value))
+                    .chain(plan.orchard_notes.iter().map(|n| n.value))
+                    .chain(plan.ironwood_notes.iter().map(|n| n.value)),
+            )?,
             dust_added_to_fee: 0,
             is_sweep,
             expiry_height: self.shielded_expiry_for(target_height, &plan)?,
@@ -3652,7 +4038,7 @@ impl Wallet {
             change: plan.change,
             change_address,
             inputs: plan.inputs.len() as u32,
-            total_in: plan.inputs.iter().map(|c| c.value).sum(),
+            total_in: tx::sum_zat(plan.inputs.iter().map(|c| c.value))?,
             dust_added_to_fee: plan.dust_added_to_fee,
             is_sweep,
             expiry_height,
@@ -3736,6 +4122,67 @@ impl Wallet {
             .remove(&preview.id)
             .ok_or_else(|| WalletError::PreviewStale("unknown preview id".into()))?;
         let (raw, txid, pending) = match st.kind {
+            PlanKind::Pq { plan, dest, change_index } => {
+                let target = (self.chain_tip() + 1).max(st.target_height);
+                let expiry = st.preview.expiry_height;
+                if self.expiry_for(target, true)? < expiry || !self.pq_receive_available() {
+                    return Err(WalletError::PreviewStale("PQ spend is no longer valid; preview it again".into()));
+                }
+                tx::pq::check_branch(self.data.coin, self.data.network, target, expiry)?;
+                let locked = self.locked();
+                if !plan.inputs.iter().all(|c| self.pq_spendable_coins().contains(c)
+                    && !locked.contains(&tx::pq::lock_key(c))) {
+                    return Err(WalletError::PreviewStale("a PQ input was spent or is locked".into()));
+                }
+                let point = self.data.sapling.as_ref().and_then(|s| s.tip.as_ref())
+                    .ok_or_else(|| WalletError::PreviewStale("missing PQ checkpoint".into()))?;
+                let rpc = Rpc::new(self.data.rpc.clone())?;
+                if point.height != self.chain_tip()
+                    || rpc.block_count()? != point.height
+                    || rpc.block_hash(point.height)? != point.block_hash
+                {
+                    return Err(WalletError::PreviewStale("PQ checkpoint is not at the node tip; sync again".into()));
+                }
+                let seed = self.seed()?;
+                let (signer, public_key) = crate::viewkey::ViewingKeys::seed_pq_signer(self.data.network, &seed[..])?;
+                for coin in &plan.inputs {
+                    let prev = rpc.raw_transaction_verbose(&tx::pq::prev_txid(coin))?;
+                    let raw = prev.get("hex").and_then(|v| v.as_str())
+                        .and_then(|s| hex::decode(s).ok())
+                        .ok_or_else(|| WalletError::Refused("node did not return the full PQ previous transaction".into()))?;
+                    tx::pq::check_prevout(coin, &public_key, &raw)?;
+                }
+                let change_dest = if plan.change > 0 {
+                    if self.data.next_internal != change_index {
+                        return Err(WalletError::PreviewStale("change index moved".into()));
+                    }
+                    let (_, addr) = self.derive_next(Chain::Internal)?;
+                    if Some(&addr) != st.preview.change_address.as_ref() {
+                        return Err(WalletError::Internal("PQ change address mismatch".into()));
+                    }
+                    Some(keys::parse_destination(self.data.coin, self.data.network, &addr)?.to_transparent())
+                } else {
+                    None
+                };
+                let signed = tx::pq::sign(&plan, &signer, &public_key, &dest.to_transparent(), change_dest, target, expiry)?;
+                let pending = PendingTx {
+                    txid: signed.txid.clone(),
+                    inputs: plan.inputs.iter().map(tx::pq::lock_key).collect(),
+                    to: st.preview.to.clone(),
+                    amount: plan.amount,
+                    fee: plan.fee,
+                    change: plan.change,
+                    change_address: st.preview.change_address.clone(),
+                    expiry_height: expiry,
+                    created: now(),
+                    nullifiers: vec![],
+                    shielded_change: 0,
+                    orchard_change: 0,
+                    ironwood_change: 0,
+                    raw_hex: String::new(),
+                };
+                (signed.raw, signed.txid, pending)
+            }
             PlanKind::Transparent {
                 plan,
                 dest,
@@ -3873,6 +4320,7 @@ impl Wallet {
                         "this payment spends Ironwood notes, which start at the NU6.3 (Ironwood) activation; preview it again".into(),
                     ));
                 }
+                // Set by `from_data` for every wallet that holds a Sapling state.
                 let state = self.data.sapling.as_ref().expect("set");
                 let anchor = state.anchor()?;
                 let orchard_anchor = state.orchard_anchor()?;
@@ -3966,8 +4414,13 @@ impl Wallet {
         };
         // Record as pending first so a crash after broadcast never double-spends.
         let expiry_height = pending.expiry_height;
+        let pending_txid = pending.txid.clone();
         self.data.pending.push(pending);
-        self.save()?;
+        if let Err(e) = self.save() {
+            // Nothing was broadcast: the send is dropped, so its inputs are free again.
+            self.data.pending.retain(|p| p.txid != pending_txid);
+            return Err(e);
+        }
         Ok(SignedTransaction {
             txid,
             raw_hex: hex::encode(&raw),
@@ -3985,7 +4438,10 @@ impl Wallet {
             self.save()?;
         }
         let result = signed.send(&self.data.rpc);
-        self.record_broadcast(signed, &result)?;
+        // The broadcast has already happened: a save error must not hide its txid from the caller.
+        if let Err(e) = self.record_broadcast(signed, &result) {
+            eprintln!("warning: could not save broadcast state for {}: {e}", signed.txid);
+        }
         result.map(|txid| SentTransaction {
             txid,
             preview: signed.preview.clone(),
@@ -4036,8 +4492,11 @@ impl Wallet {
     /// swap ids and deposit addresses can never make it larger or break it, and
     /// every status refresh does not rewrite and re-encrypt the whole wallet.
     /// Upsert by swap id.
+    /// Refuses to write when the existing sidecar cannot be read, so a damaged file is
+    /// never replaced by a store holding only the new swap.
     pub fn record_swap(&mut self, swap: crate::swap::Swap) -> Result<()> {
-        let mut store = self.swap_store();
+        let mut store = crate::swap::try_load_sidecar(&self.path, &self.passphrase)?;
+        self.merge_legacy_swaps(&mut store);
         store.upsert(swap);
         crate::swap::save_sidecar(
             &self.path,
@@ -4058,12 +4517,16 @@ impl Wallet {
     /// then dropped on the next save).
     fn swap_store(&self) -> crate::swap::SwapStore {
         let mut store = crate::swap::load_sidecar(&self.path, &self.passphrase);
+        self.merge_legacy_swaps(&mut store);
+        store
+    }
+
+    fn merge_legacy_swaps(&self, store: &mut crate::swap::SwapStore) {
         for old in &self.data.exchange.swaps {
             if store.get(&old.id).is_none() {
                 store.swaps.push(old.clone());
             }
         }
-        store
     }
 }
 
@@ -4076,10 +4539,12 @@ impl SignedTransaction {
         match Rpc::new(rpc.clone())?.send_raw_transaction(&self.raw_hex, &self.txid) {
             Ok(t) => {
                 if t != self.txid {
-                    return Err(WalletError::Internal(format!(
-                        "node returned txid {t}, expected {}",
-                        self.txid
-                    )));
+                    // The node accepted a transaction with another txid: ours may be out there
+                    // too, so the caller must not retry.
+                    return Err(WalletError::BroadcastOutcomeUnknown {
+                        txid: self.txid.clone(),
+                        detail: format!("node returned txid {t}, expected {}", self.txid),
+                    });
                 }
                 Ok(t)
             }
@@ -4179,6 +4644,22 @@ fn plan_has_t_out(plan: &crate::shield::ShieldedPlan) -> bool {
         .any(|p| matches!(p.recipient, crate::shield::Recipient::Transparent(_)))
 }
 
+/// The coin's constants are known and the coin is live on this network.
+fn check_coin_live(coin: crate::params::ZcashCoin, network: Network) -> Result<()> {
+    crate::params::check_coin_constants(coin)?;
+    crate::params::ZcashParams::new(coin, network).ensure_supported()?;
+    crate::params::ZcashParams::new(coin, network).ensure_coin_live()?;
+    Ok(())
+}
+
+/// Refuses to create a wallet over an existing file.
+fn ensure_absent(path: &Path) -> Result<()> {
+    if path.exists() {
+        return Err(WalletError::FileExists(path.to_path_buf()));
+    }
+    Ok(())
+}
+
 mod subtle_eq {
     pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         if a.len() != b.len() {
@@ -4190,6 +4671,8 @@ mod subtle_eq {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
+
     #[test]
     fn synced_ignores_the_time_estimate() {
         use super::is_synced;
@@ -4205,8 +4688,6 @@ pub(crate) mod tests {
         assert!(!is_synced(true, false, Some(5), Testnet, Some(3)));
         assert!(!is_synced(true, true, None, Testnet, Some(3)));
     }
-
-    use super::*;
 
     #[test]
     fn create_open_import_addresses() {
@@ -4275,13 +4756,9 @@ pub(crate) mod tests {
         // The wallet was created with the passphrase "old": the failing change is
         // from "old" to "new", and the file must still open with "old" after it.
         let mut w = wallet_at_one_with(&p, Network::Regtest, "old");
-        // A directory where the save puts its temporary file makes that write fail.
-        let tmp = dir
-            .path()
-            .join(format!("c.wallet.tmp{}", std::process::id()));
-        std::fs::create_dir(&tmp).unwrap();
+        // The next file write on this thread fails before touching disk.
+        crate::storage::FAIL_NEXT_WRITE.with(|f| f.set(true));
         assert!(w.change_passphrase("old", "new").is_err());
-        std::fs::remove_dir(&tmp).unwrap();
         // The next save of the same session (a GUI keeps the wallet open) keeps the file under
         // the passphrase the user was told is still in place.
         w.new_receive_address().unwrap();
@@ -4387,7 +4864,7 @@ pub(crate) mod tests {
 
     /// A test wallet with an explicit birthday of 1. Wallet::create with no birthday
     /// asks the node for the tip (a new wallet scans from the current block); these tests
-    /// have no node, and their synthetic chains start at height 1, so 1 is rom the start.
+    /// have no node, and their synthetic chains start at height 1, so 1 is from the start.
     fn wallet_at_one(path: &std::path::Path, net: Network) -> Wallet {
         Wallet::create_for_with_birthday(
             crate::params::ZcashCoin::Zecnero,
@@ -4414,6 +4891,30 @@ pub(crate) mod tests {
         )
         .unwrap()
         .0
+    }
+
+    /// A wallet file whose Argon2id settings are below the current defaults is re-sealed on
+    /// open, so the header records the current settings afterwards. Test defaults are the
+    /// lowered `cfg(test)` values, so the file is rewritten below them first.
+    #[test]
+    fn weak_kdf_file_is_resealed_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("k.wallet");
+        let w = wallet_at_one_with(&p, Network::Regtest, "pw");
+        drop(w);
+        // Rewrite the header with a memory cost that is below the defaults but still at the
+        // storage floor; the AEAD header check would reject an edit, so re-seal with that KDF.
+        let (_, net, _, pt) = crate::storage::read_encrypted_full(&p, "pw").unwrap();
+        crate::storage::write_encrypted_with_kdf_for_test(&p, net, "pw", &pt, 8 * 1024, 1, 1)
+            .unwrap();
+        let before = crate::storage::file_kdf(&p).unwrap();
+        assert!(crate::storage::kdf_below_current(&before) || before.m_cost_kib == 8 * 1024);
+        let w = Wallet::open(&p, "pw").unwrap();
+        drop(w);
+        let after = crate::storage::file_kdf(&p).unwrap();
+        assert_eq!(after.m_cost_kib, 8 * 1024);
+        assert!(!crate::storage::kdf_below_current(&after));
+        Wallet::open(&p, "pw").unwrap();
     }
 
     #[test]
@@ -4503,9 +5004,8 @@ pub(crate) mod tests {
                 .collect(),
         )
         .unwrap()
-        // The library's encode stamps Zcash's HRPs now that the crate is
-        // pristine upstream; the wallet's own HRP is what a real recipient
-        // string would carry.
+        // The library's encode stamps Zcash's HRPs; the wallet's own HRP is
+        // what a real recipient string would carry.
         .encode_with_hrp(net.params().hrp_unified_address())
     }
 
@@ -4699,6 +5199,8 @@ pub(crate) mod tests {
             orchard_notes: vec![],
             ironwood_tree: String::new(),
             ironwood_notes: vec![],
+            pq_coins: None,
+            pq_history: false,
         });
     }
 
@@ -4726,6 +5228,8 @@ pub(crate) mod tests {
             orchard_actions: 0,
             orchard_value_balance: 0,
             ironwood_value_balance: 0,
+            compact: false,
+            pq: None,
         };
         w.data
             .sapling
@@ -5143,10 +5647,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn shielded_refused() {
+    fn shielded_recipient_refused() {
         // A real ZMR-format Sapling address (wallet HRP ntestsapling), the
         // same key material the other tests use; zcash_address's own encoder
-        // stamps Zcash's HRPs now that the crate is pristine upstream.
+        // stamps Zcash's HRPs, so the wallet's HRP is built by hand.
         let k = crate::sapling::SaplingKeys::from_seed(crate::params::ZcashCoin::Zecnero, Network::Testnet, &[7u8; 64]);
         let (_, a) = k.address_from(0).unwrap();
         let z = crate::sapling::encode_address(crate::params::ZcashCoin::Zecnero, Network::Testnet, &a);
@@ -5301,6 +5805,8 @@ pub(crate) mod tests {
             orchard_actions: 0,
             orchard_value_balance: 0,
             ironwood_value_balance: 0,
+            compact: false,
+            pq: None,
         }
     }
 
@@ -5376,11 +5882,51 @@ pub(crate) mod tests {
             orchard_notes,
             ironwood_tree: String::new(),
             ironwood_notes: vec![],
+            pq_coins: None,
+            pq_history: false,
         });
         for t in txs {
             st.txs.insert(t.txid.clone(), t);
         }
         st
+    }
+
+    #[test]
+    fn pq_history_keeps_net_fee_and_payee_after_pending_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = wallet_at_one(&dir.path().join("wallet.bin"), Network::Regtest);
+        let change = w.order[0].clone();
+        let payee = "external-payee".to_owned();
+        let mut receive = TxInfo::compact("receive".into(), 10, 1);
+        receive.pq = Some(crate::sapling::PqActivity { received: 500, spent: 0, fee: None });
+        let mut spend = TxInfo::compact("spend".into(), 11, 1);
+        spend.pq = Some(crate::sapling::PqActivity { received: 0, spent: 500, fee: None });
+        w.data.sapling = Some(scan_at(&w, 11, vec![], vec![receive, spend.clone()]));
+
+        let mut p = pending("spend", &[], &[], 50);
+        p.to = payee.clone();
+        p.amount = 300;
+        p.fee = 10;
+        p.change = 190;
+        w.data.pending.push(p);
+        let check = |w: &Wallet| {
+            let entries = w.local_history(10);
+            assert_eq!(entries.len(), 2);
+            assert_eq!((entries[0].height, entries[0].net, entries[0].fee), (Some(11), -310, Some(10)));
+            assert_eq!(entries[0].counterparties, vec![payee.clone()]);
+            assert!(!entries[0].shielded);
+            assert_eq!((entries[1].net, entries[1].fee), (500, None));
+        };
+        check(&w);
+
+        let mut full = tx_info("spend", Some(11), false);
+        full.pq = Some(crate::sapling::PqActivity { fee: Some(10), ..Default::default() });
+        full.outputs = vec![(300, Some(payee.clone())), (190, Some(change))];
+        // A legacy address RPC record for change takes precedence over the compact
+        // metadata, but must not hide PQ attribution from the scan.
+        w.data.transparent.txs.insert(full.txid.clone(), full);
+        w.data.pending.clear();
+        check(&w);
     }
 
     /// The transparent answer of a round: the node at `tip` lists `utxos`, and `txs` with their
@@ -5435,6 +5981,8 @@ pub(crate) mod tests {
                 done: scanned_to == tip,
             })),
             rpc: w.data.rpc.clone(),
+            sync_source: w.data.sync_source,
+            sync_indexer_url: w.data.sync_indexer_url.clone(),
         }
     }
 
@@ -5761,7 +6309,7 @@ pub(crate) mod tests {
         assert!(matches!(
             w.select_shielded_payments(&[], &[], &notes, &[], pay(550_000_000)),
             Err(WalletError::InsufficientFunds {
-                spendable: 500_000_000,
+                spendable: 600_000_000,
                 ..
             })
         ));
@@ -5902,6 +6450,8 @@ pub(crate) mod tests {
                 orchard_notes: vec![],
                 ironwood_tree: "00".into(),
                 ironwood_notes: vec![],
+                pq_coins: None,
+            pq_history: false,
             });
             if let Some(h) = mined {
                 job.sapling
@@ -6530,6 +7080,40 @@ mod coin_tests {
         assert!(mua.starts_with("nutest1"), "{mua}");
     }
 
+    #[test]
+    fn pq_receive_requires_consent_and_persists_it() {
+        const ZEC: ZcashCoin = ZcashCoin::Zcash;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pq.wallet");
+        let net = Network::Mainnet;
+        let height = 3_685_000;
+        let (mut w, _, _) = Wallet::create_for_with_birthday(ZEC, &path, "pw", net, offline(net), Some(height)).unwrap();
+        assert!(!w.pq_receive_available());
+        assert!(w.pq_receive_address(true).unwrap().is_none());
+        assert!(crate::viewkey::decode(ZEC, net, &w.export_viewing_keys("pw").unwrap().uivk).unwrap().keys.pq_receivers.is_none());
+        w.data.transparent.height = height;
+        w.data.sapling.as_mut().unwrap().tip = Some(crate::sapling::ScanPoint {
+            height, block_hash: "01".repeat(32),
+            tree: "000000".into(), notes: vec![],
+            orchard_tree: "000000".into(), orchard_notes: vec![],
+            ironwood_tree: "000000".into(), ironwood_notes: vec![],
+            pq_coins: None,
+            pq_history: false,
+        });
+        assert!(!w.pq_receive_available());
+        w.data.sapling.as_mut().unwrap().tip.as_mut().unwrap().pq_coins = Some(vec![]);
+        assert!(w.pq_receive_available());
+        assert!(w.pq_receive_address(false).unwrap().is_none());
+        let address = w.pq_receive_address(true).unwrap().unwrap();
+        let parsed = crate::orchard_pool::decode_unified(ZEC, net, &address).unwrap().unwrap();
+        assert_eq!(parsed.pq_p2sh, w.view.pq_receivers.as_ref().and_then(|p| p.get(0)));
+        assert!(parsed.orchard.is_none());
+        assert!(crate::viewkey::decode(ZEC, net, &w.export_viewing_keys("pw").unwrap().uivk).unwrap().keys.pq_receivers.is_some());
+        drop(w);
+        let mut w = Wallet::open(&path, "pw").unwrap();
+        assert_eq!(w.pq_receive_address(false).unwrap(), Some(address));
+    }
+
     /// ZEC viewing-key import: a ZEC key creates a ZEC watch-only file, a ZMR key is refused.
     #[test]
     fn zec_import_viewing_key_uses_the_coins_prefixes() {
@@ -6694,7 +7278,11 @@ mod coin_tests {
 
         // A damaged sidecar is empty, not fatal: the wallet still opens.
         std::fs::write(&sidecar, b"not a wallet file").unwrap();
-        let w3 = Wallet::open(&path, "pw").unwrap();
+        let mut w3 = Wallet::open(&path, "pw").unwrap();
         assert!(w3.list_swaps().is_empty());
+
+        // Recording over a damaged sidecar is refused and leaves the damaged file as it was.
+        assert!(w3.record_swap(mk("swap-2")).is_err());
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"not a wallet file");
     }
 }

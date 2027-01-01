@@ -1284,11 +1284,13 @@ fn founder_spends_across_nu2() {
     let d_o = qevranta_wallet::orchard_pool::encode_orchard_only(
         Network::Regtest,
         &qevranta_wallet::shield::orchard_receiver(Network::Regtest, &d_u).unwrap(),
-    );
+    )
+    .unwrap();
     let e_o = qevranta_wallet::orchard_pool::encode_orchard_only(
         Network::Regtest,
         &qevranta_wallet::shield::orchard_receiver(Network::Regtest, &e_u).unwrap(),
-    );
+    )
+    .unwrap();
     assert!(d_u != d_o, "D's unified address has a Sapling receiver too");
 
     let url = node.rpc.url.clone();

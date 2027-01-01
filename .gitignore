@@ -1,41 +1,61 @@
-# Build output
-build/
-.dart_tool/
-.flutter-plugins-dependencies
-target/
-**/ephemeral/
+# Rust / Cargo
+/target/
+**/target/
+*.rlib
+*.rmeta
+
+# Flutter / build
+qevranta_wallet_app/build/
+qevranta_wallet_app/.dart_tool/
+qevranta_wallet_app/**/ephemeral/
+qevranta_wallet_app/.flutter-plugins-dependencies
 Generated.xcconfig
 flutter_export_environment.sh
 dist/
+*.g.dart
 
-# Staged third-party binaries. arti is fetched by scripts\fetch-arti.ps1
-windows/bin/
-arti.exe
-
-# Wallet and app data. Never commit
-data/
+# Secrets & sensitive local artifacts
+*.ppk
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
 *.wallet
 *.wallet.pending
 *.wallet.lock
-*.sqlite3
-*.sqlite3-*
-*.log
 *.zbk
 device_lock.json
-
-# Signing material and local configuration
-local.properties
-key.properties
-*.jks
-*.keystore
-*.pem
-*.key
+*.zip
+*.tar.gz
+*.cookie
 .env
+.ssh/
+.secrets/
+node.json
+wallets.json
+key.properties
+local.properties
 
-# Working notes
-HANDOFF*.md
+# Runtime artifacts (never commit these)
+data/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.db
+*.db-shm
+*.db-wal
+*.log
 
-# Editors
-.vscode/
+# OS / editor
+.DS_Store
+Thumbs.db
 .idea/
+.vscode/
 *.iml
+HANDOFF*.md
+*HANDOFF*.txt
+*-search.txt
+core-proxy.txt
+REVIEW_FINDINGS*.md

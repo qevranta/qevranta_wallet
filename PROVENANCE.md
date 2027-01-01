@@ -19,6 +19,7 @@ only from zecnero.org and the Zecnero project's own repositories.
 | `vendor/zcash_protocol/` | Upstream `zcash_protocol` (v0.12.1) | MIT OR Apache-2.0 | Vendored; ZMR/ZEC network constants and Qevranta's multi-network work are applied as patches (see `patches/`) |
 | `vendor/zcash_primitives/` | Upstream `zcash_primitives` (v0.32.0) | MIT OR Apache-2.0 | Vendored; Qevranta multi-network work applied as a patch |
 | `vendor/zcash_address/` | Upstream `zcash_address` (v0.15.1) | MIT OR Apache-2.0 | Vendored; Qevranta multi-network work applied as a patch |
+| `qevranta-lightwalletd/` | Qevranta original work | MIT | Blocking gRPC client for lightwalletd-compatible indexers: compact block range, mempool snapshot, transaction and `lightd_info`. Vendors the upstream `lightwallet-protocol` protos (v0.7.0, commit f32801f2); `protoc` comes from `protoc-bin-vendored`. No libzcash dependencies |
 | `patches/` | Qevranta-authored diffs | N/A | Applied to the vendored trees so they stay diff-comparable against their upstreams |
 
 ## Notes
@@ -36,6 +37,11 @@ only from zecnero.org and the Zecnero project's own repositories.
   Flutter/Dart packages) under their own licenses. The ZMR coin mark in
   `assets/brand/` comes from the Zecnero brand kit and is used only to identify
   the currency, as permitted for third-party wallets.
+- **`qevranta-lightwalletd/`** is Qevranta's own crate, built on tonic/tokio
+  and the vendored lightwallet-protocol protobuf definitions (upstream v0.7.0,
+  commit f32801f2). It has no libzcash dependencies and is the only part of the
+  wallet that speaks gRPC; the node JSON-RPC path (sends, broadcasts, tip,
+  transparent lookups) is unchanged and lives in `qevranta-wallet/`.
 - **`vendor/` trees** are kept as close to their published upstream releases as
   possible; the patched copies are what the build resolves through
   `[patch.crates-io]` in the workspace `Cargo.toml`.

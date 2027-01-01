@@ -5,6 +5,7 @@ import '../services/clipboard_guard.dart';
 import '../services/coin_caps.dart';
 import '../services/device_lock.dart';
 import '../services/node_directory.dart';
+import '../services/reauth.dart';
 import '../services/security.dart';
 import '../services/wallet_service.dart';
 import '../services/wallet_store.dart';
@@ -31,6 +32,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _torBusy = false;
   TorSummary? _torSummary;
   bool _nodeBusy = false;
+  // Sync source: the hosted indexer, shown only where one exists for the open wallet.
+  bool _indexerHosted = false;
+  bool _indexerOn = false;
+  bool _indexerBusy = false;
+  // The user's own indexer address, '' for the hosted one.
+  String _indexerUrl = '';
   String? _flash;
   Timer? _flashTimer;
   Timer? _poll;
@@ -83,6 +90,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _refreshTor();
     _poll = Timer.periodic(const Duration(seconds: 2), (_) => _refreshTor());
     _loadOpenNetwork();
+    DeviceLock.instance.addListener(_onLockChanged);
+  }
+
+  /// An app lock drops the revealed seed and viewing key from state: the screen may be
+  /// left on, but no secret should stay in Dart memory while the app is locked.
+  void _onLockChanged() {
+    if (!DeviceLock.instance.locked) return;
+    if (!mounted) return;
+    setState(() {
+      _exportSeed = '';
+      _exportViewKey = '';
+      _exportAddress = '';
+    });
   }
 
   /// Which network the open wallet is on, so the node directory filters
@@ -104,7 +124,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// Selects a directory node (preset or custom). Onion nodes need Tor, so a
   /// Tor-off selection is refused before anything is applied or saved.
-  Future<void> _selectNode(NodeEntry entry) async {
+  Future<void> _selectNode(NodeEntry entry, {bool authorised = false}) async {
     final cfg = NodeStore.load();
     // The same refusal covers "default": resolve the effective URL (explicit
     // selection, or the network's default node) before the onion check.
@@ -112,6 +132,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _snack('Onion addresses only work through Tor. Turn Tor on first.');
       return;
     }
+    if (!cfg.useTor && !isOnionHost(entry.url)) {
+      _snack('Tor is off: this clearnet node sees your IP address and wallet queries.');
+    }
+    if (!authorised && !await _confirmNode(entry.url)) return;
     setState(() => _nodeBusy = true);
     final err = await WalletService.applyNodeUrl(entry.url);
     if (!mounted) return;
@@ -136,6 +160,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'only works through Tor. Turn Tor on first.');
       return;
     }
+    // The URL shown in the dialog: the default node's when no explicit one is set.
+    if (!await _confirmNode(effective ?? 'the default node for $_network')) return;
     setState(() => _nodeBusy = true);
     final err = await WalletService.applyNodeUrl('');
     if (!mounted) return;
@@ -199,13 +225,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _snack(invalid);
       return;
     }
+    // Authorised before the entry is stored, so a refused check leaves nothing behind.
+    if (!await _confirmNode(url)) return;
     CustomNodeStore.add(NodeEntry(
         name: name, url: url, network: _network, coin: _coin, isPreset: false));
     // Select it right away: the user just chose it, so an extra tap adds
     // nothing. Failure to apply leaves the store entry but no selection.
-    await _selectNode(NodeEntry(
-        name: name, url: url, network: _network, coin: _coin, isPreset: false));
+    await _selectNode(
+        NodeEntry(name: name, url: url, network: _network, coin: _coin, isPreset: false),
+        authorised: true);
     if (mounted) setState(() {}); // refresh the directory list
+  }
+
+  /// Passphrase check for a node change; tells the user when it is refused.
+  Future<bool> _confirmNode(String url) async {
+    final ok = await SendAuth.confirmNodeChange(context, nodeUrl: url);
+    if (!ok) _snack('Node not changed. Passphrase not confirmed.');
+    return ok;
   }
 
   Future<void> _removeCustomNode(NodeEntry entry) async {
@@ -234,7 +270,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void dispose() {
     _poll?.cancel();
     _flashTimer?.cancel();
+    DeviceLock.instance.removeListener(_onLockChanged);
     ScreenSecurity.disable();
+    // Exported secrets leave state with the screen (item 73).
+    _exportAddress = '';
+    _exportViewKey = '';
+    _exportSeed = '';
     _urlCtrl.dispose();
     _rescanCtrl.dispose();
     super.dispose();
@@ -242,7 +283,85 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _refreshTor() async {
     final s = await WalletService.torSummary();
-    if (mounted) setState(() => _torSummary = s);
+    final hosted = await WalletService.syncIndexerHosted();
+    final on = hosted && await WalletService.syncIndexerOn();
+    final url = await WalletService.syncIndexerUrl();
+    if (mounted) {
+      setState(() {
+        _torSummary = s;
+        _indexerHosted = hosted;
+        _indexerUrl = url;
+        if (!_indexerBusy) _indexerOn = on;
+      });
+    }
+  }
+
+  Future<void> _setIndexer(bool on) async {
+    setState(() {
+      _indexerBusy = true;
+      _indexerOn = on;
+    });
+    final err = await WalletService.setSyncIndexer(on);
+    if (!mounted) return;
+    setState(() {
+      _indexerBusy = false;
+      _indexerOn = err == null ? on : !on;
+    });
+    await _refreshTor();
+    if (err != null) {
+      _snack(err);
+    } else {
+      _flashSaved(on ? 'Syncing from the indexer. Saved.' : 'Syncing from your node. Saved.');
+    }
+  }
+
+  /// Sets the user's own indexer address; empty returns to the hosted indexer. Checked
+  /// before saving, so a refused address leaves the setting as it was.
+  Future<void> _editIndexerUrl() async {
+    final urlCtl = TextEditingController(text: _indexerUrl);
+    final url = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Indexer address'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+                'Leave empty to use the Qevranta indexer. Your own indexer must be a .onion address with a port.',
+                style: TextStyle(fontSize: 12)),
+            const SizedBox(height: 12),
+            TextField(
+              controller: urlCtl,
+              decoration: const InputDecoration(
+                labelText: 'URL',
+                hintText: 'http://<your-indexer>.onion:9077',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, urlCtl.text.trim()),
+              child: const Text('Save')),
+        ],
+      ),
+    );
+    urlCtl.dispose();
+    if (url == null) return;
+    final err = await WalletService.setSyncIndexerUrl(url);
+    if (!mounted) return;
+    if (err != null) {
+      _snack(err);
+      return;
+    }
+    if (mounted) setState(() => _indexerUrl = url);
+    _flashSaved(url.isEmpty
+        ? 'Indexer address reset to the Qevranta indexer.'
+        : 'Indexer address saved. It applies at the next sync.');
   }
 
   void _flashSaved(String text) {
@@ -308,6 +427,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _snack(invalid);
       return;
     }
+    if (!NodeStore.load().useTor && !isOnionHost(text)) {
+      _snack('Tor is off: this clearnet node sees your IP address and wallet queries.');
+    }
+    if (!await _confirmNode(text)) return;
     setState(() => _nodeBusy = true);
     final err = await WalletService.applyNodeUrl(text);
     if (!mounted) return;
@@ -398,42 +521,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _revealSeed() async {
-    final passCtrl = TextEditingController();
     final entered = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Reveal seed phrase'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'This reveals the seed phrase that controls every coin in this '
-              'wallet. Anyone who sees it can spend your funds. Make sure '
-              'nobody is watching your screen, then keep it offline and private.',
-              style: TextStyle(color: Colors.white70, fontSize: 12),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: passCtrl,
-              obscureText: true,
-              decoration: const InputDecoration(
-                labelText: 'Wallet passphrase',
-                border: OutlineInputBorder(),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(ctx, passCtrl.text),
-              child: const Text('Reveal seed')),
-        ],
+      builder: (ctx) => const _PassphrasePrompt(
+        title: 'Reveal seed phrase',
+        body: 'This reveals the seed phrase that controls every coin in this '
+            'wallet. Anyone who sees it can spend your funds. Make sure '
+            'nobody is watching your screen, then keep it offline and private.',
+        action: 'Reveal seed',
       ),
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) => passCtrl.dispose());
     if (entered == null || entered.isEmpty) return;
     try {
       final words = await WalletService.revealSeed(passphrase: entered);
@@ -445,44 +542,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _exportWallet() async {
-    final passCtrl = TextEditingController();
     final entered = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Export wallet details'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'This reveals your unified address and VIEWING key. Anyone '
-              'with the viewing key can see every incoming transaction to '
-              'this wallet. Keep it private.',
-              style: TextStyle(color: Colors.white70, fontSize: 12),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: passCtrl,
-              obscureText: true,
-              decoration: const InputDecoration(
-                labelText: 'Wallet passphrase',
-                border: OutlineInputBorder(),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel')),
-          FilledButton(
-              onPressed: () => Navigator.pop(ctx, passCtrl.text),
-              child: const Text('Reveal details')),
-        ],
+      builder: (ctx) => const _PassphrasePrompt(
+        title: 'Export wallet details',
+        body: 'This reveals your unified address and VIEWING key. Anyone '
+            'with the viewing key can see every incoming transaction to '
+            'this wallet. Keep it private.',
+        action: 'Reveal details',
       ),
     );
-    // Delay disposal until the dialog has finished its exit animation
-    // (same pattern as the picker's prompt helpers).
-    WidgetsBinding.instance.addPostFrameCallback((_) => passCtrl.dispose());
     if (entered == null || entered.isEmpty) return;
     try {
       final b = await WalletService.exportBundle(passphrase: entered);
@@ -559,6 +628,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const Text('Node',
                 style: TextStyle(color: Colors.white70, fontSize: 12)),
             const SizedBox(height: 8),
+
+            // ---- Sync source ----------------------------------------------
+            // Shown only where a hosted indexer exists (Zecnero Mainnet, experimental).
+            if (_indexerHosted) ...[
+              SwitchListTile(
+                title: const Text('Sync from Qevranta indexer'),
+                subtitle: const Text(
+                    'Experimental. Downloads blocks over Tor from the Qevranta indexer '
+                    'instead of your node. Your node still checks the chain tip and sends transactions.'),
+                value: _indexerOn,
+                onChanged: _indexerBusy ? null : _setIndexer,
+              ),
+              ListTile(
+                title: const Text('Indexer address'),
+                subtitle: Text(_indexerUrl.isEmpty
+                    ? 'Qevranta indexer'
+                    : _indexerUrl),
+                trailing: const Icon(Icons.edit_outlined, size: 20),
+                onTap: _editIndexerUrl,
+              ),
+            ],
+            const SizedBox(height: 16),
 
             // ---- Node directory ----------------------------------------
             // Presets first, then the user's custom nodes, filtered by the
@@ -751,6 +842,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const Text('Seed phrase (private)',
                   style: TextStyle(color: Colors.white70, fontSize: 12)),
               RevealText(data: _exportSeed),
+              // The seed is held in Dart only while shown: it can be dropped at once.
+              TextButton(
+                onPressed: () => setState(() => _exportSeed = ''),
+                child: const Text('Hide seed phrase'),
+              ),
             ],
             const SizedBox(height: 24),
             if (DeviceLock.supported) ...[
@@ -797,6 +893,66 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Asks for the wallet passphrase before a secret is shown. The controller belongs to this
+/// widget, so it is disposed with the dialog's own element, after the dialog has gone.
+class _PassphrasePrompt extends StatefulWidget {
+  final String title;
+  final String body;
+  final String action;
+
+  const _PassphrasePrompt({
+    required this.title,
+    required this.body,
+    required this.action,
+  });
+
+  @override
+  State<_PassphrasePrompt> createState() => _PassphrasePromptState();
+}
+
+class _PassphrasePromptState extends State<_PassphrasePrompt> {
+  final _passCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _passCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            widget.body,
+            style: const TextStyle(color: Colors.white70, fontSize: 12),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _passCtrl,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: 'Wallet passphrase',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel')),
+        FilledButton(
+            onPressed: () => Navigator.pop(context, _passCtrl.text),
+            child: Text(widget.action)),
+      ],
     );
   }
 }

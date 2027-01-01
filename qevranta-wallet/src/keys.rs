@@ -21,14 +21,19 @@ impl SeedPhrase {
 
     /// Parses and normalizes (lowercase, single spaces). Checks word list and checksum.
     pub fn parse(words: &str) -> Result<SeedPhrase> {
-        let norm = Zeroizing::new(
-            words
-                .split_whitespace()
-                .map(|w| w.to_lowercase())
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
-        let n = norm.split(' ').count();
+        // One buffer, lowercased character by character: no intermediate String or Vec
+        // holds a word, so no copy of the seed is left unzeroized.
+        let mut norm = Zeroizing::new(String::with_capacity(words.len()));
+        let mut n = 0usize;
+        for w in words.split_whitespace() {
+            if n > 0 {
+                norm.push(' ');
+            }
+            for c in w.chars() {
+                norm.extend(c.to_lowercase());
+            }
+            n += 1;
+        }
         if ![12, 15, 18, 21, 24].contains(&n) {
             return Err(WalletError::InvalidSeedPhrase(format!(
                 "expected 24 words (or 12/15/18/21), got {n}"
@@ -43,8 +48,9 @@ impl SeedPhrase {
         &self.0
     }
 
-    pub fn words(&self) -> Vec<String> {
-        self.0.split(' ').map(str::to_string).collect()
+    /// The words, zeroized when the returned value is dropped.
+    pub fn words(&self) -> Zeroizing<Vec<String>> {
+        Zeroizing::new(self.0.split(' ').map(str::to_string).collect())
     }
 
     /// The 64-byte BIP-39 seed (empty BIP-39 passphrase).
@@ -201,8 +207,7 @@ pub fn parse_destination(coin: ZcashCoin, network: Network, addr: &str) -> Resul
             return Err(WalletError::ShieldedNotSupported(addr.to_string()));
         }
     }
-    if let Ok(za) = zcash_address::ZcashAddress::try_from_encoded(addr) {
-        let _ = za;
+    if zcash_address::ZcashAddress::try_from_encoded(addr).is_ok() {
         return Err(WalletError::ShieldedNotSupported(addr.to_string()));
     }
     Err(WalletError::InvalidAddress(addr.to_string()))
@@ -241,9 +246,9 @@ pub fn parse_wif(coin: ZcashCoin, network: Network, wif: &str) -> Result<SecretK
                 found: found.into(),
             });
         }
-        let mut secret_bytes = [0u8; 32];
+        let mut secret_bytes = Zeroizing::new([0u8; 32]);
         secret_bytes.copy_from_slice(&bytes[1..33]);
-        SecretKey::from_secret_bytes(secret_bytes)
+        SecretKey::from_secret_bytes(*secret_bytes)
             .map_err(|_| WalletError::InvalidKey("secret out of range".into()))
     })();
     bytes.zeroize();

@@ -114,12 +114,13 @@ class _SwapScreenState extends State<SwapScreen> {
     });
     try {
       final a = await WalletService.swapAddress(coin: coin);
-      if (!mounted) return;
+      // A slower fetch for a coin the user has since left must not overwrite the current one (item 72).
+      if (!mounted || coin != _walletCoin) return;
       setState(() => _walletAddr.text = a);
     } catch (e) {
       // Could not fetch an address for the new coin: clear the stale one rather
       // than leave the previous coin's address in place under the new label.
-      if (mounted) {
+      if (mounted && coin == _walletCoin) {
         setState(() {
           _walletAddr.text = '';
           _status = 'Could not load the $coin address: $e';
@@ -165,6 +166,8 @@ class _SwapScreenState extends State<SwapScreen> {
       _warn('Enter an amount first.');
       return;
     }
+    final fromCoin = _fromCoin;
+    final toCoin = _toCoin;
     setState(() {
       _busy = true;
       _status = 'Getting quotes...';
@@ -172,11 +175,13 @@ class _SwapScreenState extends State<SwapScreen> {
     });
     try {
       final q = await WalletService.swapQuote(
-        fromCoin: _fromCoin,
-        toCoin: _toCoin,
+        fromCoin: fromCoin,
+        toCoin: toCoin,
         amount: amount,
       );
+      // A quote for a pair or amount the user has since changed must not show as current (item 71).
       if (!mounted) return;
+      if (_fromCoin != fromCoin || _toCoin != toCoin || _amount.text.trim() != amount) return;
       setState(() {
         _quotes = q;
         _status = q.offers.isEmpty
@@ -202,6 +207,34 @@ class _SwapScreenState extends State<SwapScreen> {
     // Trocador takes a refund address; pass the wallet-side address for the
     // from coin when it is known (empty string is not accepted by the API).
     final refund = _refundAddress.isEmpty ? null : _refundAddress;
+    // Nothing is created at the provider until the user has checked where the funds go.
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Confirm swap'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Send ${o.amountFrom} ${_coinLabel(o.fromCoin)}'),
+            Text('Receive about ${o.amountTo} ${_coinLabel(o.toCoin)}'),
+            Text('Provider: ${o.provider}'),
+            const SizedBox(height: 12),
+            const Text('Payout address:'),
+            SelectableText(payout, style: const TextStyle(fontSize: 12)),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Create swap')),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
     setState(() {
       _busy = true;
       _status = 'Creating swap with ${o.provider}...';

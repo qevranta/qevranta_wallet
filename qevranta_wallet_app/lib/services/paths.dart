@@ -81,7 +81,7 @@ class AppPaths {
       Directory(oldDir).renameSync(newDir);
       _rewriteIndexPaths(oldDir, newDir);
     } catch (e) {
-      debugPrint('wallet folder migration failed: $e');
+      if (kDebugMode) debugPrint('wallet folder migration failed: $e');
     }
   }
 
@@ -109,7 +109,7 @@ class AppPaths {
         idx.writeAsStringSync(const JsonEncoder.withIndent('  ').convert(list));
       }
     } catch (e) {
-      debugPrint('wallets.json path rewrite failed: $e');
+      if (kDebugMode) debugPrint('wallets.json path rewrite failed: $e');
     }
   }
 

@@ -35,7 +35,8 @@ class _RevealTextState extends State<RevealText> {
   String get _masked {
     if (!widget.showHintWhileHidden) return '••••••';
     final d = widget.data;
-    if (d.length <= 12) return '••••';
+    // The hint shows 10 + 6 characters, so a shorter value would be shown whole: hide it.
+    if (d.length < 17) return '••••';
     return '${d.substring(0, 10)}...${d.substring(d.length - 6)}';
   }
 

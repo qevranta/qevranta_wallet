@@ -21,6 +21,9 @@ class _SendScreenState extends State<SendScreen> {
   final _memo = TextEditingController();
   String _result = '';
   bool _busy = false;
+  bool _maxBusy = false;
+  bool _usePq = false;
+  bool _pqAvailable = false;
 
   /// The open wallet's coin ('zecnero' | 'zcash') and network ('mainnet' |
   /// 'testnet'), for the coin-aware address fast-fail. Loaded once on open;
@@ -38,10 +41,14 @@ class _SendScreenState extends State<SendScreen> {
     try {
       final c = await WalletService.coin();
       final n = await WalletService.network();
+      final pq = const bool.fromEnvironment('PQ_RECEIVE_PREVIEW') &&
+          c == 'zcash' && n == 'testnet' &&
+          await WalletService.pqReceiveAvailable();
       if (mounted) {
         setState(() {
           _coin = c;
           _network = n;
+          _pqAvailable = pq;
           _coinLoaded = true;
         });
       }
@@ -58,8 +65,8 @@ class _SendScreenState extends State<SendScreen> {
 
   /// The coin the flow should use: the cached coin only once a real read
   /// succeeded, otherwise a fresh read of the open wallet. Returns null when no
-  /// wallet is open — the flow then lets the wallet's own decode be the
-  /// authority instead of applying the Zecnero address rules to it by fallback.
+  /// wallet is open — the flow then stops rather than applying any coin's
+  /// address rules or ticker by fallback.
   Future<String?> _currentCoin() async {
     if (_coinLoaded) return _coin;
     try {
@@ -105,22 +112,43 @@ class _SendScreenState extends State<SendScreen> {
     setState(() => _to.text = text);
   }
 
+  /// Local checks before the node is asked: a plain positive decimal with at most 8 places.
+  String? _amountError(String s) {
+    if (!RegExp(r'^(\d+|\d*\.\d+)$').hasMatch(s)) {
+      return 'Enter the amount as a number, like 1.5.';
+    }
+    final places = s.contains('.') ? s.split('.').last.length : 0;
+    if (places > 8) return 'At most 8 decimal places.';
+    if ((double.tryParse(s) ?? 0) <= 0) return 'The amount must be more than zero.';
+    return null;
+  }
+
   Future<void> _sendMax() async {
+    if (_maxBusy) return;
     final to = _to.text.trim();
     if (to.isEmpty) {
       _warn('Enter the recipient first, so the fee can be worked out.');
       return;
     }
+    setState(() => _maxBusy = true);
     try {
       final p = await WalletService.previewSendMax(
         to: to,
         memo: _memo.text.trim().isEmpty ? null : _memo.text.trim(),
       );
       if (!mounted) return;
-      setState(() => _amount.text = p.maxAmount);
+      setState(() {
+        _amount.text = p.maxAmount;
+        _result = '';
+      });
       _warn('Max amount set (spendable minus the fee).');
     } catch (e) {
-      _warn('Could not work out the max amount: $e');
+      // Shown under the form as well as in the snackbar, so it stays after the snackbar goes.
+      final msg = 'Could not work out the max amount: $e';
+      if (mounted) setState(() => _result = msg);
+      _warn(msg);
+    } finally {
+      if (mounted) setState(() => _maxBusy = false);
     }
   }
 
@@ -147,35 +175,41 @@ class _SendScreenState extends State<SendScreen> {
     // on the fallback default, or a ZEC wallet would be judged by Zecnero's
     // rules and told its own addresses are not Zecnero addresses.
     final String? read = await _currentCoin();
+    if (read == null) {
+      // No coin could be read (no wallet open): do NOT apply any coin's
+      // address rules or ticker by fallback. Stop here.
+      _warn('No wallet is open.');
+      return;
+    }
+    final coin = read;
+    if (mounted && coin != _coin) {
+      setState(() => _coin = coin);
+    }
     var network = _network;
     try {
       network = await WalletService.network();
     } catch (_) {
       // keep the cached network
     }
-    final String coin;
-    if (read == null) {
-      // No coin could be read (no wallet open): do NOT apply any coin's
-      // address rules. The wallet's own decode on preview is the authority and
-      // will refuse a bad address with the right coin's message.
-      coin = _coin;
-    } else {
-      coin = read;
-      if (mounted && coin != _coin) {
-        setState(() => _coin = coin);
-      }
-    }
     final to = _to.text.trim();
     final amount = _amount.text.trim();
-    final memo = _memo.text.trim();
+    final pq = _usePq;
+    final memo = pq ? '' : _memo.text.trim();
 
-    final refused = refusedReasonForAddress(to, coin: coin, network: network);
+    final refused = pq && !isTransparentDestination(to, coin: coin)
+        ? 'Enter a Zcash testnet transparent address (tm or t2).'
+        : refusedReasonForAddress(to, coin: coin, network: network);
     if (refused != null) {
       _warn(refused);
       return;
     }
     if (amount.isEmpty) {
       _warn('Enter an amount first.');
+      return;
+    }
+    final amountError = _amountError(amount);
+    if (amountError != null) {
+      _warn(amountError);
       return;
     }
 
@@ -188,13 +222,17 @@ class _SendScreenState extends State<SendScreen> {
     final ticker = CoinCaps.of(coin).ticker;
     String feeText;
     String previewId;
+    String shownAmount;
     try {
-      final p = await WalletService.previewSend(
-        to: to,
-        amount: amount,
-        memo: memo.isEmpty ? null : memo,
-      );
+      final p = pq
+          ? await WalletService.previewSendPq(to: to, amount: amount)
+          : await WalletService.previewSend(
+              to: to,
+              amount: amount,
+              memo: memo.isEmpty ? null : memo,
+            );
       previewId = p.id;
+      shownAmount = p.amount;
       feeText = '${p.fee} $ticker'
           '${p.inputs > 0 ? '  (${p.inputs} input${p.inputs == 1 ? '' : 's'})' : ''}'
           '${p.isSweep ? '  [sweep]' : ''}';
@@ -207,7 +245,7 @@ class _SendScreenState extends State<SendScreen> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Confirm send'),
+        title: Text(pq ? 'Confirm experimental PQ send' : 'Confirm send'),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -226,9 +264,14 @@ class _SendScreenState extends State<SendScreen> {
                 style: TextStyle(color: Colors.white54, fontSize: 11),
               ),
               const SizedBox(height: 12),
-              Text('Amount: $amount $ticker'),
+              Text('Amount: $shownAmount $ticker'),
               const SizedBox(height: 8),
               Text('Fee: $feeText'),
+              if (pq) ...[
+                const SizedBox(height: 8),
+                const Text('Testnet only. The recipient output and any change '
+                    'are public and are not post-quantum protected.'),
+              ],
               if (memo.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 Text('Memo: $memo'),
@@ -260,7 +303,7 @@ class _SendScreenState extends State<SendScreen> {
     if (ok != true || !mounted) return;
 
     final authorised =
-        await SendAuth.confirm(context, amount: amount, recipient: to);
+        await SendAuth.confirm(context, amount: amount, ticker: ticker, recipient: to);
     if (!mounted) return;
     if (!authorised) {
       _warn('Send not authorised. Nothing was broadcast.');
@@ -313,10 +356,19 @@ class _SendScreenState extends State<SendScreen> {
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(20),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (_pqAvailable)
+            SwitchListTile(
+              title: const Text('Spend PQ funds (experimental)'),
+              subtitle: const Text('Zcash testnet only. Sends to a transparent address.'),
+              value: _usePq,
+              onChanged: _busy || _maxBusy || _flowActive
+                  ? null
+                  : (value) => setState(() => _usePq = value),
+            ),
           TextField(
             controller: _to,
             decoration: InputDecoration(
-              labelText: 'To (unified address)',
+              labelText: _usePq ? 'To (testnet transparent address)' : 'To (unified address)',
               border: const OutlineInputBorder(),
               suffixIcon: IconButton(
                 icon: const Icon(Icons.paste),
@@ -333,19 +385,26 @@ class _SendScreenState extends State<SendScreen> {
             decoration: InputDecoration(
               labelText: _ticker == null ? 'Amount' : 'Amount ($_ticker)',
               border: const OutlineInputBorder(),
-              suffixIcon: IconButton(
-                icon: const Icon(Icons.bolt),
+              suffixIcon: _usePq ? null : IconButton(
+                icon: _maxBusy
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.bolt),
                 tooltip: 'Send max',
-                onPressed: _sendMax,
+                onPressed: _maxBusy ? null : _sendMax,
               ),
             ),
           ),
           const SizedBox(height: 12),
-          TextField(
-            controller: _memo,
-            decoration: const InputDecoration(
-                labelText: 'Memo (optional)', border: OutlineInputBorder()),
-          ),
+          if (!_usePq)
+            TextField(
+              controller: _memo,
+              decoration: const InputDecoration(
+                  labelText: 'Memo (optional)', border: OutlineInputBorder()),
+            ),
           const SizedBox(height: 20),
           if (_busy)
             const Center(child: CircularProgressIndicator())

@@ -30,13 +30,13 @@ pub enum WalletError {
     InvalidKey(String),
     #[error("invalid address: {0}")]
     InvalidAddress(String),
-    #[error("shielded addresses are not supported by this transparent-only wallet: {0}")]
+    #[error("this address type is not supported for sending (transparent addresses only): {0}")]
     ShieldedNotSupported(String),
     #[error("address is for {found}, but this wallet is on {expected}")]
     WrongNetwork { expected: Network, found: String },
     #[error("wallet file is for {found}, but this tool is for {expected}")]
     WrongCoin { expected: String, found: String },
-    #[error("Mainnet is not supported yet: its SLIP-44 coin type is not decided")]
+    #[error("Mainnet is not supported yet")]
     MainnetNotSupported,
     #[error("invalid amount: {0}")]
     InvalidAmount(String),
@@ -79,7 +79,8 @@ pub enum WalletError {
     NodeNetworkMismatch { wallet: Network, node: String },
     #[error("RPC URL must be a loopback address (127.0.0.1/localhost/[::1]): {0}")]
     NonLoopbackRpc(String),
-    #[error("node RPC error {code}: {message}")]
+    #[error("node RPC error {code}: {}", crate::display_text(message))]
+    // `message` comes from the node: shown through display_text like the other node text.
     Rpc { code: i64, message: String },
     #[error("could not get the Sapling parameters: {0}")]
     ParamsDownload(String),

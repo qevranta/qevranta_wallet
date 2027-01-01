@@ -817,3 +817,23 @@ Otherwise `WalletError::NotSynced(reason)`.
   whose vendored schedule does not start Mainnet under NU2 (0x03524D5A, Zecnero spec §6,
   2026.1.2). Before, it also took NU1's 0x02524D5A (v4.4), so a build against an older
   zecnerod tree (founder/gate-v1, the 0.3.2 kit's) ran and signed Mainnet spends for NU1.
+- v4.5, also (2026-12-30, lightwalletd Phase 1), additive: **the scan reads blocks through a
+  `ChainSource`.** New `chain` module (`qevranta_wallet::chain`, re-exported from the crate
+  root):
+  - `trait ChainSource: Send + Sync` with `block_range(from, to) -> Result<Blocks>` (a lazy
+    iterator of `ChainBlock { height, header, txs }`), `block_hash(height) -> Result<Option<String>>`
+    (`None`: the source cannot answer per height, and the scan confirms the recorded block
+    through the next block's `prevHash` instead), `tree_state(height) -> Result<TreeState>`, and
+    `batch_hint()` (default `BLOCK_BATCH`, 20). `TreeState` carries the three pool trees in the
+    wallet's own hex encoding, so a source with a different wire shape maps into the same fields.
+  - `FullNodeSource::new(&Rpc, coin, network)` is the node path, unchanged in behaviour:
+    `getblock` in JSON-RPC batches (8 through a SOCKS proxy), `parse_block_at` under the block's
+    own consensus branch, `z_gettreestate` with the roots cross-checked. `block_hash` is
+    `getblockhash`.
+  - `sapling::scan` and `sapling::scan_view` take `&dyn ChainSource` where they took `&Rpc`.
+    The initial scan point is `source.tree_state(birthday.max(1) - 1)`; the prefetch thread asks
+    the source for `block_range` batches and stops when the scan stops (budget, or a broken hash
+    link). `initial_point` also refuses a `TreeState` for another height.
+  - `chain::links_to(source, height, hash, tip)` is the reorg check: the source's hash at that
+    height, else the `prevHash` of the block above it. The node path keeps `getblockhash`.
+  - `send`, the tip and the branch check stay on `crate::Rpc`; the source is a block source only.

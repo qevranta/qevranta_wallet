@@ -719,7 +719,7 @@ pub fn build(
 /// The Sapling prover of a build with no Sapling spends or outputs. zcash_primitives'
 /// builder takes a prover for every build but uses it only to prove a Sapling bundle, and a
 /// transaction without Sapling spends or outputs has none, so no method here is ever called.
-struct NoSaplingProver;
+pub(crate) struct NoSaplingProver;
 
 impl sapling::prover::SpendProver for NoSaplingProver {
     type Proof = std::convert::Infallible;
